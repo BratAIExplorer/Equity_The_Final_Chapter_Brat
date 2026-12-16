@@ -1,0 +1,20 @@
+# Secrets
+.env
+.encryption_key
+
+# State & Tokens
+macd_bot_state.json
+
+# Logs
+*.log
+
+# Caches & Local Data
+nifty500_cache.csv
+*.xlsx
+__pycache__/
+*.pyc
+.DS_Store
+
+# Backups & env variants
+*.bak*
+.env.*
