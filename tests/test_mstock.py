@@ -395,14 +395,15 @@ check("a stranger's OTP is ignored", len(http.calls) == n)
 import mstock_check
 READ_ROUTES = {**AUTO_OK, ("GET", "/user/fundsummary"): ok_([{"SEG": "A"}]),
                ("GET", "/portfolio/holdings"): ok_(HOLD), ("GET", "/instruments/scriptmaster"): Resp(None, 200, SCRIPT_MASTER),
-               ("GET", "/portfolio/positions"): ok_(POS)}
+               ("GET", "/portfolio/positions"): ok_(POS), ("GET", "/orders"): ok_([])}
 out = []
 c, http = auto_client(READ_ROUTES)
 good = mstock_check.run_checks(c, say=out.append, ask=lambda _: "000000")
 text = "\n".join(out)
 check("check script passes on a healthy API", good is True and "PASS login" in text and "PASS holdings fields" in text)
 check("check script lists the holding it understood", "MAHABANK" in text and "547" in text)
-check("check script never places an order", not any(x["path"].startswith("/orders") for x in http.calls))
+check("check script never places an order", not any(x["path"].startswith("/orders") and x["method"] != "GET" for x in http.calls))
+check("check script only reads the order book", any(x["path"] == "/orders" and x["method"] == "GET" for x in http.calls))
 check("check script prints no token, password or secret", "AUTOTOK" not in text and "P1" not in text and SECRET not in text)
 thin = [{"tradingsymbol": "X", "instrument_token": 11377, "quantity": 5, "last_price": 10}]       # no average_price
 c, _ = auto_client({**READ_ROUTES, ("GET", "/portfolio/holdings"): ok_(thin)})
@@ -411,6 +412,31 @@ check("check script flags a field mStock stopped sending", any("MISSING holdings
 c, _ = auto_client({**READ_ROUTES, ("POST", "/session/verifytotp"): err("Please enter correct TOTP")})
 out = []
 check("check script fails cleanly when login fails", mstock_check.run_checks(c, say=out.append, ask=lambda _: "1") is False and any("FAIL" in l for l in out))
+
+# --- 11. order book (read-only), from the docs' GET /orders example
+BOOK = [{"order_id": "111", "status": "Complete", "status_message": None, "order_timestamp": "21-12-2026 09:16:01",
+         "tradingsymbol": "BSE", "transaction_type": "SELL", "quantity": 6, "filled_quantity": 6, "average_price": 4317.1},
+        {"order_id": "222", "status": "Rejected", "status_message": "RMS: FUND LIMIT INSUFFICIENT", "order_timestamp": "21-12-2026 09:16:02",
+         "tradingsymbol": "MON100", "transaction_type": "SELL", "quantity": 20, "filled_quantity": 0, "average_price": 0},
+        None, "junk"]
+c, http = client({("GET", "/orders"): ok_(BOOK)})
+c.logged_in = True
+book = c.orders()
+check("order book keeps real rows, skips junk", [o["order_id"] for o in book] == ["111", "222"])
+check("order book shows status, side, filled and message", book[0]["status"] == "Complete" and book[0]["side"] == "SELL"
+      and book[0]["filled"] == 6 and book[1]["status"] == "Rejected" and "FUND" in book[1]["message"])
+check("order book is a read (GET /orders only)", http.paths() == ["/orders"] and http.calls[0]["method"] == "GET")
+c, http = client({("GET", "/orders"): ok_(None)})
+c.logged_in = True
+check("empty order book is an empty list", c.orders() == [])
+out = []
+c, _ = auto_client({**READ_ROUTES, ("GET", "/orders"): ok_(BOOK)})
+mstock_check.run_checks(c, say=out.append, ask=lambda _: "")
+text = "\n".join(out)
+check("check script lists today's orders", "PASS order book: 2" in text and "Rejected" in text and "FUND LIMIT" in text)
+out = []
+c, _ = auto_client({**READ_ROUTES, ("GET", "/orders"): ok_([])})
+check("check script passes with no orders today", mstock_check.run_checks(c, say=out.append, ask=lambda _: "") is True and any("order book: 0" in l for l in out))
 
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

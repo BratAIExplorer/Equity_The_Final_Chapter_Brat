@@ -65,7 +65,16 @@ def run_checks(client, say=print, ask=input):
     except Exception as e:
         say(f"FAIL positions: {e}")
         ok = False
-    say("No orders were placed." if ok else "Fix the FAIL lines first. No orders were placed.")
+    try:
+        book = client.orders()
+        say(f"PASS order book: {len(book)} today")
+        for o in book:
+            why = f"  ({o['message'][:80]})" if o["message"] else ""
+            say(f"     {o['time']}  {o['side']} {o['tradingsymbol']}  {o['filled']}/{o['quantity']} filled  {o['status']}{why}")
+    except Exception as e:
+        say(f"FAIL order book: {e}")
+        ok = False
+    say("This check placed no orders." if ok else "Fix the FAIL lines first. This check placed no orders.")
     return bool(ok)
 
 

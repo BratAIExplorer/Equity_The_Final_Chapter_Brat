@@ -345,6 +345,23 @@ class MstockClient:
                         "pnl": self._profit(qty, average, last)})
         return out
 
+    def orders(self):
+        """Today's order book (read-only): shows whether an order was Complete, Pending or Rejected, and why."""
+        out = []
+        for o in self._call("GET", "/orders") or []:
+            if not isinstance(o, dict):
+                continue
+            out.append({"order_id": str(o.get("order_id") or ""),
+                        "tradingsymbol": self._plain(str(o.get("tradingsymbol") or "")),
+                        "side": str(o.get("transaction_type") or "").upper(),
+                        "status": str(o.get("status") or ""),
+                        "quantity": int(_num(o.get("quantity"))),
+                        "filled": int(_num(o.get("filled_quantity"))),
+                        "average_price": _num(o.get("average_price")),
+                        "message": str(o.get("status_message") or ""),
+                        "time": str(o.get("order_timestamp") or "")})
+        return out
+
     def positions(self):
         net = []
         for p in ((self._call("GET", "/portfolio/positions") or {}).get("net")) or []:

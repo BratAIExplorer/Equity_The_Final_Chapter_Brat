@@ -73,8 +73,7 @@ If the automatic login fails the bot warns you **once a day**, keeps retrying on
 back to asking for the code. mStock is often in maintenance on weekends (login returns 403, 502 or 503): do not
 change keys because of that, just retry on Monday.
 
-Before trusting it with money, run the read-only check on the server. It logs in and shows what the bot would
-see, and flags any field mStock stopped sending. It places **no** orders:
+Before trusting it with money, run the read-only check on the server. It logs in, lists holdings, positions and today's order book (Complete / Pending / Rejected, with the reason), and flags any field mStock stopped sending. It places **no** orders:
 
 ```bash
 .venv/bin/python mstock_check.py
