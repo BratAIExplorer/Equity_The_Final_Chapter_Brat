@@ -82,7 +82,7 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 
 ### Telegram Alerting
 *   Alerts are sent **once** per fresh crossover (tracked independently per timeframe in `macd_bot_state.json`) to prevent spam.
-*   The alert title explicitly states if it's a **Daily** or **Weekly** crossover (e.g. `📢 New MACD Weekly Bullish Crossover Detected!`).
+*   The alert title is `📢 New Daily Bullish Signal Detected!_Brat`. Every Telegram message from the bot and the watchman carries `_Brat` at the end of its title line (`tag_title`; the `_` must be escaped in Markdown messages or Telegram rejects them).
 *   Crossover dates and relative lookbacks are customized (e.g. "X days ago" for Daily, "X weeks ago" for Weekly).
 *   Crossover date is stored in `macd_bot_state.json` as a memory filter.
 *   The trigger text details the Symbol, CMP, Crossover Date, Qty, Invested, Target 1 & Final Target (with profits), Stop Loss (with risk), and a clear buying advice string.
@@ -91,32 +91,33 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 
 ## 7. Interactive Order Execution & Tracking
 
-### Session Caching & Zerodha Authentication
-*   **Session Token Caching**: Upon successful login, the active token is saved to `macd_bot_state.json`.
+### Broker choice, Session Caching & Authentication (broker switch added 2026-12-20)
+*   **Which broker**: `BROKER` in `.env` picks it: `mstock` (default, **mStock / Mirae Asset MAPS, Type A**) or `zerodha` (kept as an option, not used). Code: `broker.py` (switch), `mstock_client.py`, `zerodha_client.py`. Both clients offer the same methods, so the bot does not care which one is active.
+*   **Every mStock API detail is in `.env`** (see `.env.example`): base URL, API version header, OTP checksum, product, order variety, symbol suffix, auth mode, timeout. Defaults match the docs: https://tradingapi.miraeassetmaps.in/docs/v1/typeA/User/
+*   **Session Token Caching**: Upon successful login, the active token is saved to `macd_bot_state.json` (key `broker_access_token`).
 *   **Auto-Restore**: On startup or restart, the bot attempts to load the cached token and validate the session. If valid, it reconnects immediately.
-*   **Interactive Login link**: If the session has expired or is invalid, the bot sends a link to Telegram: `🔗 [Authorize Zerodha]`.
-*   **Manual Login**: User can type `login` at any time to force a new link request.
-*   **Interactive Prompts**: Once the user authorizes the login, they copy and paste the redirected URL (e.g., `https://127.0.0.1:8000/?status=success&request_token=XXXXXX`) into the Telegram bot chat. The bot automatically extracts the token and connects to Zerodha.
-*   **Allowed IPs whitelisting**: Orders are whitelisted by registering both the public IPv4 and IPv6 addresses on separate lines in the Kite Developer portal settings.
+*   **mStock login (OTP mode, default)**: when the session is missing or expired the bot calls `connect/login` with your username and password, mStock texts an OTP to your phone, and the bot asks for it on Telegram. Reply with the OTP; the bot calls `session/token` and is logged in. **The token dies at 12:00 AM the same day, so this happens once every trading day.** TOTP mode (`MSTOCK_AUTH_MODE=totp`): reply with the authenticator code instead; no SMS is sent.
+*   **Zerodha login (only if `BROKER=zerodha`)**: the bot sends an authorize link; you paste the redirected URL back.
+*   **Manual Login**: User can type `login` at any time to start a new login.
+*   **Static IP**: not checked against mStock's rules. Ask mStock whether the server IP must be registered. For Zerodha it was registered in the Kite Developer portal.
 
 ### Customise Quantity
 *   Each alert also has `➖ 50%`, `➕ Double` and `✏️ Custom` buttons. Custom asks you to type a number in the chat. The Buy/Sell buttons then use the new quantity. (Present in code since July; documented 2026-12-16.)
 
 ### Interactive Buy/Sell Buttons
 *   Each crossover alert is sent with inline buttons: `[ 🛒 Buy {Qty} Qty ]` and `[ 🛑 Sell {Qty} Qty ]`.
-*   Clicking **Buy** or **Sell** places a **Market Order** immediately on Zerodha (Cash & Carry / CNC mode) to guarantee execution at prevailing prices.
-*   **Verified Broker Order Configuration**:
-    *   **Variety**: `"REGULAR"`
-    *   **Product Type**: `"CNC"`
-    *   **Exchange**: `"NSE"`
-    *   **Trading Symbol**: Standard symbols (e.g. `BIOCON`) without any broker-specific suffixes.
-*   **Price at click time**: the order is a market order, so it fills at the live price when you press Buy, not the alert price (`market_protection=1.0` caps slippage at 1%). The quantity is fixed when the alert is sent (₹25,000 / alert price) unless you change it with the quantity buttons; it is not recomputed at click time. Targets and Stop Loss also stay as at alert time.
+*   Clicking **Buy** or **Sell** places a **Market Order** immediately on the active broker (Cash & Carry / CNC mode) to guarantee execution at prevailing prices.
+*   **Broker Order Configuration**:
+    *   **mStock (default)**: `POST {MSTOCK_BASE_URL}/orders/{MSTOCK_ORDER_VARIETY}` with `order_type=MARKET`, `product=MSTOCK_PRODUCT` (CNC), `validity=DAY`, `price=0`, exchange `NSE`, symbol = ticker + `MSTOCK_SYMBOL_SUFFIX` (`-EQ`, e.g. `BIOCON-EQ`, as in the mStock docs). The reply is judged by its `status` field, because mStock can answer HTTP 200 with an error.
+    *   **Zerodha**: variety REGULAR, product CNC, exchange NSE, plain symbol (e.g. `BIOCON`).
+*   **Price at click time**: the order is a market order, so it fills at the live price when you press Buy, not the alert price (Zerodha only: `market_protection=1.0` caps slippage at 1%; mStock has no such field, so there is **no slippage cap on mStock**). The quantity is fixed when the alert is sent (₹25,000 / alert price) unless you change it with the quantity buttons; it is not recomputed at click time. Targets and Stop Loss also stay as at alert time.
 *   After successful execution, the button block on the Telegram message is edited to show `[Executed: BUY/SELL {Qty} Qty]`.
 
 ### Automated Target Profit Sell (₹300 Target)
-*   **Active Holdings & Positions Scanning**: During every 5-minute scan cycle, the bot scans active **Holdings** (multi-day trades) and **Positions** (same-day open trades) directly from your Zerodha account.
+*   **Active Holdings & Positions Scanning**: During every 5-minute scan cycle, the bot scans active **Holdings** (multi-day trades) and **Positions** (same-day open trades) directly from your broker account.
+*   **mStock data quirks (handled in `mstock_client.py`)**: the API's own `pnl` fields come back as 0, so profit is worked out as `(last_price - average_price) x quantity` (and is 0 if either price is missing). Holdings name companies in full ("BANK OF MAHARASHTRA"), so each holding is turned into its NSE ticker through the script master (`instruments/scriptmaster`, matched on `instrument_token`); a holding that cannot be matched is skipped and logged, never guessed. Positions with a blank product are read as CNC.
 *   **Check frequency**: a separate thread checks every **10 seconds** during market hours (not once per 5-minute scan).
-*   **Auto-Sell Trigger (default)**: If the unrealized P&L of any trade in either holdings or positions touches or exceeds **₹300**, the bot immediately places a market sell order for the full quantity to lock in the profit. This applies to ALL Zerodha holdings/positions, not only trades the bot placed. **Decision (Bharat, 2026-12-16): keep it this way** - sell at the default profit whether bought via the bot or manually.
+*   **Auto-Sell Trigger (default)**: If the unrealized P&L of any trade in either holdings or positions touches or exceeds **₹300**, the bot immediately places a market sell order for the full quantity to lock in the profit. This applies to ALL holdings/positions in the broker account, not only trades the bot placed. **Decision (Bharat, 2026-12-16): keep it this way** - sell at the default profit whether bought via the bot or manually.
 *   **Custom sell per stock (added 2026-12-16)**: send these in the Telegram chat. A stock with a custom rule is NOT sold at ₹300; it follows its own rule. All other stocks keep the ₹300 default.
     *   `setsell SYMBOL 800` : sell when profit reaches ₹800
     *   `setsell SYMBOL @4200` : sell when price reaches ₹4,200
@@ -137,7 +138,12 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 
 ---
 
-## 8. Auto-start and Server Move (added 2026-12-16)
+## 8. Server, watchman and safety rules (updated 2026-12-16)
 
-*   **Auto-start (this laptop)**: Windows Task Scheduler task `BratEquity-MACD-Bot` runs `LAUNCH_MACD_BOT.bat` at logon and weekdays 11:35 local (Singapore time) = 9:05 AM IST; it may wake the laptop. To turn off: Task Scheduler, right-click the task, Disable.
-*   **Before moving to the VPS**: (1) Disable the laptop task, or two bots will alert and auto-sell twice. (2) The server already runs a separate Fortress MACD bot (`/opt/macd-bot`); use a different folder and do not overwrite it. (3) Both use single-instance port 48261, so change the port in this copy. (4) Use a separate Telegram bot token if Fortress uses the same one. (5) Add the server's IP in the Kite portal. (6) The `.bat` file is Windows only; on Linux use PM2 or systemd.
+*   **Where it runs**: the server only, under PM2 as `brat-equity-bot` (`bash start_server.sh`). The laptop auto-start is disabled. Never run two copies.
+*   **Watchman**: `watchdog.py` from cron every 10 minutes. It reads `heartbeat.txt`, written only after a scan that got data for at least 80% of stocks. Warns on Telegram after 20 quiet minutes (9:40 to 15:30 IST); sends "health OK" once a day. It cannot warn if the whole server is off.
+*   **Auto-sell safety**: one accepted order per stock per day (cleared by a new Buy through the bot); 10-minute wait after a rejection; positions only if CNC and NSE; the message says the order was sent, not filled.
+*   **State file**: written atomically under one lock; a scan merges only its own keys, so Telegram commands typed mid-scan are kept.
+*   **Broker session**: a network error no longer logs the bot out; only an expired token does. mStock is checked with `user/fundsummary` (read-only).
+*   **Static IP**: brokers may require the server's IP to be whitelisted before the API can place orders (Zerodha Kite: developer profile, IP whitelist). For mStock this is **unconfirmed**.
+*   **mStock not yet proven live (2026-12-20)**: built from the docs and tested against a pretend API only. Unverified: whether orders want `INFY-EQ` or `INFY` (change `MSTOCK_SYMBOL_SUFFIX`), what `used_quantity` means on a holding, and whether pledged shares can be sold. Do the first real order small.

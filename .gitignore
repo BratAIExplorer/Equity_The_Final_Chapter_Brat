@@ -18,3 +18,11 @@ __pycache__/
 # Backups & env variants
 *.bak*
 .env.*
+
+watchdog_state.json
+heartbeat.txt
+*.tmp
+
+# The template is safe to publish (blank values only)
+!.env.example
+.venv/

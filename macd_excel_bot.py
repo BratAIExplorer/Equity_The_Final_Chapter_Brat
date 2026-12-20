@@ -4,6 +4,8 @@ import time
 import json
 import logging
 import io
+import re
+import functools
 import datetime
 import pytz
 import requests
@@ -13,10 +15,10 @@ from openpyxl import load_workbook
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 import threading
-from zerodha_client import ZerodhaClient
+from broker import make_broker
 
 # Global Broker variables
-zerodha_client = None
+broker_client = None
 
 # Define IST timezone
 IST = pytz.timezone('Asia/Kolkata')
@@ -32,8 +34,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger("MACDBot")
 
+class RedactToken(logging.Filter):
+    """requests errors include the /bot<TOKEN>/ URL; blank it before it is written."""
+    def filter(self, record):
+        record.msg = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<redacted>", record.getMessage())
+        record.args = ()
+        return True
+
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(RedactToken())
+
+os.umask(0o077)  # state file holds the broker token
+
+# One lock for every read-change-write of the state file (scan, buttons and auto-sell are separate threads)
+STATE_LOCK = threading.RLock()
+
 # File Paths
 STATE_FILE = "macd_bot_state.json"
+HEARTBEAT_FILE = "heartbeat.txt"   # touched only after a scan that really got data
 EXCEL_FILE = "MACD_Signals.xlsx"
 CACHE_FILE = "nifty500_cache.csv"
 
@@ -72,11 +90,16 @@ def format_pct(val):
     return f"{val:+.2f}%"
 
 # Send Telegram Message
+def tag_title(text):
+    """Put _Brat at the end of the first line. Escaped, because a bare _ breaks Telegram Markdown."""
+    head, sep, rest = text.partition("\n")
+    return f"{head}\\_Brat{sep}{rest}"
+
 def send_telegram_message(text, reply_markup=None):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_ADMIN_ID,
-        "text": text,
+        "text": tag_title(text),
         "parse_mode": "Markdown"
     }
     if reply_markup:
@@ -101,11 +124,20 @@ def load_state():
             logger.error(f"Error loading state file: {e}")
     return {"alerted_crossovers": {}}
 
+def _locked(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with STATE_LOCK:
+            return func(*args, **kwargs)
+    return wrapper
+
 # Save State File
 def save_state(state):
     try:
-        with open(STATE_FILE, "w") as f:
-            json.dump(state, f, indent=4)
+        with STATE_LOCK:
+            with open(STATE_FILE + ".tmp", "w") as f:
+                json.dump(state, f, indent=4)
+            os.replace(STATE_FILE + ".tmp", STATE_FILE)   # never leaves a half-written file
     except Exception as e:
         logger.error(f"Error saving state file: {e}")
 
@@ -746,7 +778,7 @@ def log_daily_trade(action, symbol, qty, price_or_pnl):
 
 # Compile and send the daily summary report to Telegram
 def send_daily_summary(state):
-    global zerodha_client
+    global broker_client
     now = datetime.datetime.now(IST)
     today_str = now.strftime('%Y-%m-%d')
     
@@ -788,10 +820,10 @@ def send_daily_summary(state):
     total_holdings_value = 0.0
     total_unrealized_pnl = 0.0
     
-    if zerodha_client and zerodha_client.logged_in:
+    if broker_client and broker_client.logged_in:
         try:
             # Holdings
-            holdings = zerodha_client.kite.holdings()
+            holdings = broker_client.holdings()
             for h in holdings:
                 symbol = h["tradingsymbol"]
                 qty = h["quantity"]
@@ -805,7 +837,7 @@ def send_daily_summary(state):
                     portfolio_details += f"• **{symbol}** (Holding): {qty} Qty | P&L: {format_rs(pnl)}\n"
                     
             # Positions
-            positions_data = zerodha_client.kite.positions()
+            positions_data = broker_client.positions()
             net_positions = positions_data.get("net", [])
             for pos in net_positions:
                 symbol = pos["tradingsymbol"]
@@ -840,6 +872,25 @@ def send_daily_summary(state):
         logger.error("Failed to send Daily Summary report.")
 
 # Scan current holdings and positions for ₹300 profit target
+SELL_RETRY_MINUTES = 10
+sell_retry_after = {}   # symbol -> time before which a rejected auto-sell is not retried
+
+def autosell_blocked(symbol):
+    """True if an auto-sell order already went out today, or one was rejected a moment ago."""
+    now = datetime.datetime.now(IST)
+    if load_state().get("autosell_sent", {}).get(symbol) == now.strftime('%Y-%m-%d'):
+        return True
+    return symbol in sell_retry_after and now < sell_retry_after[symbol]
+
+def note_autosell(symbol, accepted):
+    now = datetime.datetime.now(IST)
+    if not accepted:
+        sell_retry_after[symbol] = now + datetime.timedelta(minutes=SELL_RETRY_MINUTES)
+        return
+    state = load_state()
+    state.setdefault("autosell_sent", {})[symbol] = now.strftime('%Y-%m-%d')
+    save_state(state)
+
 def get_sell_rule(symbol):
     """Per-stock sell rule saved from Telegram, or None for the default Rs.300 rule."""
     return load_state().get("custom_sell", {}).get(str(symbol).upper())
@@ -899,10 +950,11 @@ def handle_sell_command(text):
         return
     send_telegram_message("Use: `setsell SYMBOL 800` (profit), `setsell SYMBOL @4200` (price), `clearsell SYMBOL`, or `sells`.")
 
+@_locked
 def check_and_autosell_holdings():
-    global zerodha_client
-    if not zerodha_client or not zerodha_client.logged_in:
-        logger.info("Auto-sell check skipped: Zerodha client is not logged in.")
+    global broker_client
+    if not broker_client or not broker_client.logged_in:
+        logger.info("Auto-sell check skipped: broker client is not logged in.")
         return
 
     logger.info("Scanning current holdings & positions for Rs. 300 profit target...")
@@ -910,17 +962,18 @@ def check_and_autosell_holdings():
     
     try:
         # 1. Scan Holdings (multi-day settled positions)
-        holdings = zerodha_client.kite.holdings()
+        holdings = broker_client.holdings()
         for holding in holdings:
             symbol = holding["tradingsymbol"]
             qty = holding["quantity"]
             pnl = holding.get("pnl", 0.0)
             
-            if qty > 0 and symbol not in processed_sells and sell_due(get_sell_rule(symbol), pnl, holding.get("last_price", 0.0)):
+            if qty > 0 and symbol not in processed_sells and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, holding.get("last_price", 0.0)):
                 logger.info(f"🤖 Auto-sell trigger (Holding): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
                 processed_sells.add(symbol)
                 
                 success, msg = execute_broker_order("sell", symbol, qty)
+                note_autosell(symbol, success or msg.startswith("UNCERTAIN:"))  # unsure = may be live: do not retry today
                 if success:
                     log_daily_trade("sell", symbol, qty, pnl)
                     send_telegram_message(
@@ -928,7 +981,7 @@ def check_and_autosell_holdings():
                         f"● *Stock*: **{symbol}**\n"
                         f"● *Quantity*: {qty}\n"
                         f"● *Profit Booked*: {format_rs(pnl)}\n"
-                        f"● *Status*: Sold successfully on Zerodha."
+                        f"● *Status*: Sell order sent to {broker_client.name}. Please check it filled."
                     )
                     # Clean up tracked positions state if tracked locally
                     state = load_state()
@@ -940,18 +993,21 @@ def check_and_autosell_holdings():
                     send_telegram_message(f"❌ *Auto-Sell Failed* for holding {symbol}: `{msg}`")
 
         # 2. Scan Positions (same-day open positions)
-        positions_data = zerodha_client.kite.positions()
+        positions_data = broker_client.positions()
         net_positions = positions_data.get("net", [])
         for pos in net_positions:
             symbol = pos["tradingsymbol"]
             qty = pos["quantity"]
             pnl = pos.get("unrealised", 0.0)
+            if pos.get("product", "CNC") != "CNC" or pos.get("exchange", "NSE") != "NSE":
+                continue
             
-            if qty > 0 and symbol not in processed_sells and sell_due(get_sell_rule(symbol), pnl, pos.get("last_price", 0.0)):
+            if qty > 0 and symbol not in processed_sells and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, pos.get("last_price", 0.0)):
                 logger.info(f"🤖 Auto-sell trigger (Position): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
                 processed_sells.add(symbol)
                 
                 success, msg = execute_broker_order("sell", symbol, qty)
+                note_autosell(symbol, success or msg.startswith("UNCERTAIN:"))  # unsure = may be live: do not retry today
                 if success:
                     log_daily_trade("sell", symbol, qty, pnl)
                     send_telegram_message(
@@ -959,7 +1015,7 @@ def check_and_autosell_holdings():
                         f"● *Stock*: **{symbol}**\n"
                         f"● *Quantity*: {qty}\n"
                         f"● *Profit Booked*: {format_rs(pnl)}\n"
-                        f"● *Status*: Sold successfully on Zerodha."
+                        f"● *Status*: Sell order sent to {broker_client.name}. Please check it filled."
                     )
                     # Clean up tracked positions state if tracked locally
                     state = load_state()
@@ -977,11 +1033,11 @@ def run_scan_cycle(state):
     logger.info("Starting a new scan cycle...")
     
     # Check session validity if the client is initialized and logged in
-    global zerodha_client
-    if zerodha_client and zerodha_client.logged_in:
-        if not zerodha_client.validate_session():
-            logger.warning("Zerodha session expired during scan cycle.")
-            trigger_zerodha_login(force=False)
+    global broker_client
+    if broker_client and broker_client.logged_in:
+        if not broker_client.validate_session():
+            logger.warning("Broker session expired during scan cycle.")
+            trigger_broker_login(force=False)
             
     # 1. Fetch symbols
     symbols = get_nifty500_symbols()
@@ -1088,19 +1144,23 @@ def run_scan_cycle(state):
         except Exception as e:
             logger.error(f"Error analyzing weekly symbol {sym}: {e}")
             
-    # 5. Save state
-    save_state(state)
+    # 5. Save state: merge only what the scan owns into the latest file
+    with STATE_LOCK:
+        latest = load_state()
+        latest["alerted_crossovers"] = state["alerted_crossovers"]
+        save_state(latest)
     
     # 6. Update Excel Workbook
     update_excel_sheets(active_list, new_crossovers)
     
     # 7. Alert Telegram
     logger.info(f"Completed scan. Active: {len(active_list)}. New crossovers: {len(new_crossovers)}.")
+    unsent = []
     for item in new_crossovers:
         tf = item["Timeframe"]
         period_unit = "days" if tf == "Daily" else "weeks"
         msg = (
-            f"📢 *New MACD {tf} Bullish Crossover Detected!*\n\n"
+            f"📢 *New {tf} Bullish Signal Detected!*\n\n"
             f"● *Stock*: **{item['Symbol']}**\n"
             f"● *CMP*: {format_rs(item['CMP'])}\n"
             f"● *Crossover Date*: `{item['Crossover Date']}` ({item['Days Since Crossover']} {period_unit} ago)\n"
@@ -1129,11 +1189,27 @@ def run_scan_cycle(state):
                 ]
             ]
         }
-        send_telegram_message(msg, reply_markup=reply_markup)
+        if not send_telegram_message(msg, reply_markup=reply_markup):
+            unsent.append((tf, item["Symbol"]))
         time.sleep(1.0) # small sleep to avoid telegram rate limits
 
-    # Check live prices for tracked positions (Targets / Stop Loss met alerts)
-    check_tracked_positions(state, live_prices)
+    with STATE_LOCK:
+        latest = load_state()
+        # An alert Telegram did not accept is forgotten, so the next scan sends it again
+        for tf, sym in unsent:
+            latest["alerted_crossovers"].get(tf, {}).pop(sym, None)
+        if unsent:
+            save_state(latest)
+        # Check live prices for tracked positions (Targets / Stop Loss met alerts)
+        check_tracked_positions(latest, live_prices)
+
+    # Heartbeat for the watchman: only when most stocks actually had prices and history
+    have_history = sum(1 for s in valid_symbols if historical_data.get(s) is not None)
+    if have_history >= 0.8 * len(symbols):
+        with open(HEARTBEAT_FILE, "w") as f:
+            f.write(datetime.datetime.now(IST).isoformat())
+    else:
+        logger.error(f"Scan got data for only {have_history} of {len(symbols)} stocks.")
 
 # Check if current time is within Indian market hours (9:15 - 15:30 IST, Mon-Fri)
 def is_market_hours():
@@ -1148,9 +1224,9 @@ def is_market_hours():
     
     return start_time <= current_time <= end_time
 
-# Trigger login sequence to prompt for Zerodha login on Telegram
-def trigger_zerodha_login(force=False):
-    global zerodha_client
+# Trigger login sequence to prompt for broker login on Telegram
+def trigger_broker_login(force=False):
+    global broker_client
     
     # Load state to check daily limit
     state = load_state()
@@ -1161,47 +1237,41 @@ def trigger_zerodha_login(force=False):
         if last_login_prompt_date == today_str:
             logger.info("A login prompt was already sent today. Skipping auto-prompt to avoid spam.")
             send_telegram_message(
-                "⚠️ *Zerodha Session Expired*\n"
+                f"⚠️ *{broker_client.name if broker_client else 'Broker'} Session Expired*\n"
                 "Auto-login prompt skipped to avoid duplicate alerts today.\n"
-                "👉 Send `login` to receive the login link manually."
+                "👉 Send `login` to start the login manually."
             )
             return False
 
-    if not zerodha_client:
+    if not broker_client:
         return False
 
-    login_url = zerodha_client.get_login_url()
-    if login_url:
-        msg = (
-            "🔑 *Zerodha Login Required*\n\n"
-            "Please click the link below to log in and authorize the app:\n"
-            f"🔗 [Authorize Zerodha]({login_url})\n\n"
-            "After logging in, you will be redirected to a page (e.g. `https://127.0.0.1:8000`).\n"
-            "👉 *Copy the entire redirected URL* (or just the `request_token` from the address bar) and paste it here."
-        )
+    msg = broker_client.login_prompt()
+    if msg:
         send_telegram_message(msg)
-        
+
         # Save today's date as the last prompt date
         state["last_login_prompt_date"] = today_str
         save_state(state)
         return True
     else:
-        send_telegram_message("❌ Failed to generate Zerodha login URL. Send `login` to try again.")
+        send_telegram_message(f"❌ Failed to start the {broker_client.name} login. Send `login` to try again.")
         return False
 
-# Execute market order using Zerodha client
+# Execute market order using the configured broker client
 def execute_broker_order(action, symbol, qty):
-    global zerodha_client
-    if not zerodha_client or not zerodha_client.logged_in:
+    global broker_client
+    if not broker_client or not broker_client.logged_in:
         return False, "Broker client is not logged in."
     
     exchange = "NSE"
-    success, message = zerodha_client.place_order(symbol, exchange, qty, action.upper())
+    success, message = broker_client.place_order(symbol, exchange, qty, action.upper())
     if success and action.lower() == "sell":
         clear_sell_rule(symbol)
     return success, message
 
 # Process callback query (button click)
+@_locked
 def handle_callback_query(callback_query):
     query_id = callback_query["id"]
     chat_id = callback_query["message"]["chat"]["id"]
@@ -1320,6 +1390,7 @@ def handle_callback_query(callback_query):
                 buy_price = ltp if ltp else 0.0
                 invested = (buy_price * qty) if buy_price else 0.0
                 
+                state.get("autosell_sent", {}).pop(symbol, None)
                 tracked_positions = state.setdefault("tracked_positions", {})
                 tracked_positions[symbol] = {
                     "symbol": symbol,
@@ -1350,8 +1421,9 @@ def handle_callback_query(callback_query):
             send_telegram_message(f"❌ *Order Failed* for {symbol}: `{err_message}`")
 
 # Process incoming text message (token/URL or 'login')
+@_locked
 def handle_text_message(message):
-    global zerodha_client
+    global broker_client
     chat_id = message["chat"]["id"]
     text = message.get("text", "").strip()
     
@@ -1420,24 +1492,23 @@ def handle_text_message(message):
         handle_sell_command(text)
         return
 
-    # Check if user pasted a token/URL or typed 'login'
-    is_token_or_url = "request_token=" in text or (text.isalnum() and 20 <= len(text) <= 64)
-    
-    if is_token_or_url:
-        send_telegram_message("⏳ Verifying token and generating Zerodha session...")
-        access_token = zerodha_client.verify_request_token_and_login(text)
+    # Check if user pasted a token/URL/OTP or typed 'login'
+    if broker_client and broker_client.looks_like_login_input(text):
+        name = broker_client.name
+        send_telegram_message(f"⏳ Verifying login and generating {name} session...")
+        access_token = broker_client.verify_request_token_and_login(text)
         if access_token:
-            send_telegram_message("✅ *Zerodha Login Successful!* Session is active.")
+            send_telegram_message(f"✅ *{name} Login Successful!* Session is active.")
             # Cache the session token to the state
             state = load_state()
-            state["zerodha_access_token"] = access_token
+            state["broker_access_token"] = access_token
             state["last_login_date"] = datetime.datetime.now(IST).strftime('%Y-%m-%d')
             save_state(state)
-            logger.info("Successfully cached Zerodha access token in state.")
+            logger.info(f"Successfully cached {name} access token in state.")
         else:
-            send_telegram_message("❌ *Zerodha Login Failed*. Ensure the token is fresh and try again or send `login` to get a new link.")
+            send_telegram_message(f"❌ *{name} Login Failed*. Ensure the code is fresh and try again or send `login` to start a new login.")
     elif text.lower() == "login":
-        trigger_zerodha_login(force=True)
+        trigger_broker_login(force=True)
 
 # Background Telegram listener thread
 def telegram_listener_thread():
@@ -1508,16 +1579,18 @@ def main():
     # Load state file first
     state = load_state()
     
-    # Initialize ZerodhaClient and start Telegram listener thread
-    global zerodha_client
-    api_key = os.getenv("ZERODHA_API_KEY")
-    api_secret = os.getenv("ZERODHA_API_SECRET")
-    client_id = os.getenv("ZERODHA_CLIENT_ID")
-    
-    if all([api_key, api_secret, client_id]):
-        logger.info("Initializing Zerodha client...")
-        zerodha_client = ZerodhaClient(api_key, api_secret, client_id)
-        zerodha_client.initialize_client()
+    # Pick the broker named in .env (BROKER=mstock or zerodha) and start the Telegram listener thread
+    global broker_client
+    broker_error = None
+    try:
+        broker_client = make_broker()
+    except ValueError as e:
+        broker_error = str(e)
+        logger.error(f"Broker setting is wrong: {broker_error}")
+
+    if broker_client:
+        logger.info(f"Initializing {broker_client.name} client...")
+        broker_client.initialize_client()
         
         # Start Telegram Listener Thread
         listener = threading.Thread(target=telegram_listener_thread, daemon=True)
@@ -1531,24 +1604,25 @@ def main():
         send_telegram_message("🤖 *MACD Crossover Scanner Bot Started Online*")
         
         # Check if we have a saved token in state
-        saved_token = state.get("zerodha_access_token")
+        saved_token = state.get("broker_access_token")
         session_restored = False
         if saved_token:
-            logger.info("Found saved Zerodha access token. Verifying session...")
-            zerodha_client.kite.set_access_token(saved_token)
-            if zerodha_client.validate_session():
-                logger.info("Zerodha session successfully restored from saved token!")
-                send_telegram_message("✅ *Zerodha Session Restored*: Connected successfully.")
+            logger.info(f"Found saved {broker_client.name} access token. Verifying session...")
+            broker_client.restore_session(saved_token)
+            if broker_client.validate_session():
+                logger.info(f"{broker_client.name} session successfully restored from saved token!")
+                send_telegram_message(f"✅ *{broker_client.name} Session Restored*: Connected successfully.")
                 session_restored = True
             else:
-                logger.warning("Saved Zerodha access token is invalid or expired.")
-                
+                logger.warning(f"Saved {broker_client.name} access token is invalid or expired.")
+
         if not session_restored:
             # Trigger login to request token
-            trigger_zerodha_login(force=False)
+            trigger_broker_login(force=False)
     else:
-        logger.warning("Zerodha credentials incomplete. Order placement is disabled.")
-        send_telegram_message("🤖 *MACD Crossover Scanner Bot Started Online* (Zerodha Disabled)")
+        why = f"broker setting is wrong: {broker_error}" if broker_error else "broker credentials incomplete"
+        logger.warning(f"Order placement is disabled: {why}.")
+        send_telegram_message(f"🤖 *MACD Crossover Scanner Bot Started Online* (Broker Disabled: {why})")
     
     while True:
         try:

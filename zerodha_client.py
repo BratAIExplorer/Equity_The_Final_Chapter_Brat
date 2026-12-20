@@ -1,6 +1,7 @@
 import logging
 import urllib.parse as urlparse
 from kiteconnect import KiteConnect
+from kiteconnect.exceptions import TokenException
 
 logger = logging.getLogger("ZerodhaClient")
 
@@ -23,6 +24,8 @@ def parse_request_token(text):
     return text
 
 class ZerodhaClient:
+    name = "Zerodha"
+
     def __init__(self, api_key, api_secret, client_id):
         self.api_key = api_key
         self.api_secret = api_secret
@@ -48,6 +51,33 @@ class ZerodhaClient:
         except Exception as e:
             logger.error(f"Error generating login URL: {e}")
             return None
+
+    def login_prompt(self):
+        """Telegram text that asks for the login, or None if no link could be made."""
+        login_url = self.get_login_url()
+        if not login_url:
+            return None
+        return (
+            "🔑 *Zerodha Login Required*\n\n"
+            "Please click the link below to log in and authorize the app:\n"
+            f"🔗 [Authorize Zerodha]({login_url})\n\n"
+            "After logging in, you will be redirected to a page (e.g. `https://127.0.0.1:8000`).\n"
+            "👉 *Copy the entire redirected URL* (or just the `request_token` from the address bar) and paste it here."
+        )
+
+    def looks_like_login_input(self, text):
+        return "request_token=" in text or (text.isalnum() and 20 <= len(text) <= 64)
+
+    def restore_session(self, token):
+        if not self.kite:
+            self.initialize_client()
+        self.kite.set_access_token(token)
+
+    def holdings(self):
+        return self.kite.holdings()
+
+    def positions(self):
+        return self.kite.positions()
 
     def verify_request_token_and_login(self, request_token):
         """Exchanges the request token for an access token to establish session."""
@@ -85,11 +115,13 @@ class ZerodhaClient:
             self.logged_in = True
             logger.info("Session token is valid.")
             return True
+        except TokenException as e:
+            logger.warning(f"Session expired: {e}")
+            self.logged_in = False
         except Exception as e:
-            logger.warning(f"Session validation failed: {e}")
-            
-        self.logged_in = False
-        return False
+            # Network or server hiccup: keep the current login, try again next scan
+            logger.warning(f"Session check failed, keeping current state: {e}")
+        return self.logged_in
 
     def place_order(self, symbol, exchange, qty, side):
         """Places a market Buy or Sell order for Delivery (CNC)."""

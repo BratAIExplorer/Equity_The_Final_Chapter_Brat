@@ -1,0 +1,256 @@
+"""
+Offline end-to-end tests: fake broker, fake Telegram. No real orders, no real messages.
+Run from the project folder:  python tests/test_bot.py
+"""
+import os, sys, json, tempfile, datetime
+os.environ["TELEGRAM_BOT_TOKEN"] = "dummy"
+os.environ["TELEGRAM_ADMIN_ID"] = "1"
+for k in ("ZERODHA_API_KEY", "ZERODHA_API_SECRET", "ZERODHA_CLIENT_ID"):
+    os.environ[k] = "dummy"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+os.chdir(tempfile.mkdtemp())          # state/log/excel files go to a throwaway folder
+import numpy as np, pandas as pd
+import macd_excel_bot as b
+
+msgs = []
+b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text)
+ok = True
+def check(name, cond):
+    global ok
+    ok &= bool(cond)
+    print(("PASS " if cond else "FAIL ") + name)
+
+# --- 1. sell_due
+check("default sells at 300", b.sell_due(None, 300, 0))
+check("default holds at 299", not b.sell_due(None, 299.99, 0))
+check("profit rule 800 holds at 500", not b.sell_due({"type": "profit", "value": 800}, 500, 0))
+check("profit rule 800 sells at 800", b.sell_due({"type": "profit", "value": 800}, 800, 0))
+check("price rule sells at/above price", b.sell_due({"type": "price", "value": 100}, 10, 100))
+check("price rule holds below price", not b.sell_due({"type": "price", "value": 100}, 5000, 99.9))
+check("price rule holds when last price missing", not b.sell_due({"type": "price", "value": 100}, 5000, 0))
+
+# --- 2. Telegram commands
+b.handle_sell_command("setsell TCS 800")
+b.handle_sell_command("setsell INFY @1500")
+b.handle_sell_command("setsell BAD abc")
+b.handle_sell_command("sells")
+rules = b.load_state()["custom_sell"]
+check("setsell profit saved", rules["TCS"] == {"type": "profit", "value": 800.0})
+check("setsell price saved", rules["INFY"] == {"type": "price", "value": 1500.0})
+check("bad number rejected", "BAD" not in rules)
+check("sells lists rules", "TCS" in msgs[-1] and "INFY" in msgs[-1])
+b.handle_sell_command("clearsell INFY")
+check("clearsell removes", "INFY" not in b.load_state()["custom_sell"])
+
+# --- 3. auto-sell with a fake broker (no real orders)
+class FakeKite:
+    def holdings(self):
+        return [
+            {"tradingsymbol": "AAA", "quantity": 10, "pnl": 350.0, "last_price": 50},   # default -> sell
+            {"tradingsymbol": "TCS", "quantity": 5, "pnl": 500.0, "last_price": 4000},   # custom 800 -> hold
+            {"tradingsymbol": "BBB", "quantity": 5, "pnl": 299.0, "last_price": 50},     # below 300 -> hold
+        ]
+    def positions(self):
+        return {"net": [{"tradingsymbol": "CCC", "quantity": 3, "unrealised": 1000.0, "last_price": 70}]}
+class FakeClient:
+    logged_in = True
+    name = "FakeBroker"
+    def __init__(self): self.kite = FakeKite(); self.orders = []
+    def holdings(self): return self.kite.holdings()
+    def positions(self): return self.kite.positions()
+    def place_order(self, sym, ex, qty, action):
+        self.orders.append((sym, qty, action)); return True, "ok"
+fc = FakeClient(); b.broker_client = fc
+b.check_and_autosell_holdings()
+sold = {o[0] for o in fc.orders}
+check("default stock sold at 350", "AAA" in sold)
+check("custom stock NOT sold at 500 (rule 800)", "TCS" not in sold)
+check("299 not sold", "BBB" not in sold)
+check("position sold at 1000", "CCC" in sold)
+fc.kite.holdings = lambda: [{"tradingsymbol": "TCS", "quantity": 5, "pnl": 850.0, "last_price": 4100}]
+fc.kite.positions = lambda: {"net": []}
+b.check_and_autosell_holdings()
+check("custom stock sold at 850 (rule 800)", ("TCS", 5, "SELL") in fc.orders)
+check("rule cleared after sell", "TCS" not in b.load_state().get("custom_sell", {}))
+
+# --- 4. recency: only day 0 / day 1 post
+rng = np.random.default_rng(7)
+b.SIGNALS_FROM_DATE = "2000-01-01"
+today = datetime.datetime.now(b.IST).date()
+while today.weekday() >= 5: today -= datetime.timedelta(days=1)
+found = {}
+for seed in range(400):
+    r = np.random.default_rng(seed)
+    vals = 100 * np.exp(np.cumsum(r.normal(0.002, 0.012, 420)))
+    s = pd.Series(vals)
+    macd = s.ewm(span=12, adjust=False).mean() - s.ewm(span=26, adjust=False).mean()
+    sig = macd.ewm(span=9, adjust=False).mean()
+    up = (macd > sig).tolist(); m = macd.tolist(); g = sig.tolist()
+    for i in range(300, 420):
+        if not up[i]: continue
+        j = i
+        while j > 0 and up[j - 1]: j -= 1     # j = first bullish bar
+        k = i - j
+        if k <= 3 and k not in found:
+            idx = pd.bdate_range(end=pd.Timestamp(today), periods=i + 1)
+            ser = pd.Series(vals[:i + 1], index=idx)
+            res = b.analyze_stock("TEST", ser, float(vals[i]), "daily")
+            tail = ser.ewm(span=50, adjust=False).mean().iloc[-1] > ser.ewm(span=200, adjust=False).mean().iloc[-1] and vals[i] > ser.ewm(span=200, adjust=False).mean().iloc[-1]
+            if tail:
+                found[k] = res
+    if len(found) == 4: break
+print("days-since samples found:", sorted(found))
+for k in sorted(found):
+    res = found[k]
+    if k <= 1:
+        check(f"cross {k} day(s) ago is posted", res and res["action"] == "active" and res["data"]["Days Since Crossover"] == k)
+    else:
+        check(f"cross {k} days ago is NOT posted", res is None)
+
+# --- 4b. launch-date gate: launch = last trading day, so yesterday's cross is hidden
+def again(k):
+    for seed in range(400):
+        vals = 100 * np.exp(np.cumsum(np.random.default_rng(seed).normal(0.002, 0.012, 420)))
+        s = pd.Series(vals)
+        macd = s.ewm(span=12, adjust=False).mean() - s.ewm(span=26, adjust=False).mean()
+        up = (macd > macd.ewm(span=9, adjust=False).mean()).tolist()
+        for i in range(300, 420):
+            j = i
+            while j > 0 and up[j] and up[j - 1]: j -= 1
+            if not up[i] or i - j != k: continue
+            ser = pd.Series(vals[:i + 1], index=pd.bdate_range(end=pd.Timestamp(today), periods=i + 1))
+            e50 = ser.ewm(span=50, adjust=False).mean().iloc[-1]; e200 = ser.ewm(span=200, adjust=False).mean().iloc[-1]
+            if e50 > e200 and vals[i] > e200:
+                return ser, float(vals[i])
+b.SIGNALS_FROM_DATE = today.strftime("%Y-%m-%d")
+s0, p0 = again(0); s1, p1 = again(1)
+r0 = b.analyze_stock("TEST", s0, p0, "daily"); r1 = b.analyze_stock("TEST", s1, p1, "daily")
+check("on launch day, today's cross is posted", r0 and r0["action"] == "active")
+check("on launch day, yesterday's cross is NOT posted", r1 is None)
+
+# --- 5. weekly off
+check("weekly scan flag is off", b.ENABLE_WEEKLY_SCAN is False)
+# --- 6. Telegram buttons and typed replies, through the real handlers
+posts = []
+class _R:
+    status_code = 200
+    def json(self): return {"ok": True}
+b.requests.post = lambda url, json=None, **kw: posts.append((url.rsplit("/", 1)[-1], json)) or _R()
+b.fetch_live_ltp = lambda s: (s, 600.0)
+fc = FakeClient(); fc.kite.holdings = lambda: []; fc.kite.positions = lambda: {"net": []}; b.broker_client = fc
+def press(data, chat=1):
+    posts.clear()
+    b.handle_callback_query({"id": "q", "data": data, "message": {"chat": {"id": chat}, "message_id": 5, "text": "alert"}})
+def typed(text, chat=1):
+    b.handle_text_message({"chat": {"id": chat}, "text": text})
+def buttons():
+    mk = [j for n, j in posts if n == "editMessageReplyMarkup"][-1]["reply_markup"]["inline_keyboard"]
+    return [x["callback_data"] for row in mk for x in row]
+
+press("qty_half:KPIT:46:570.00:640.00:505.00");   check("50% button halves quantity", buttons()[0].startswith("buy:KPIT:23:"))
+press("qty_double:KPIT:46:570.00:640.00:505.00"); check("Double button doubles quantity", buttons()[0].startswith("buy:KPIT:92:"))
+press("qty_custom:KPIT:570.00:640.00:505.00"); typed("abc")
+check("bad custom quantity rejected", "Invalid quantity" in msgs[-1])
+posts.clear(); typed("15")
+check("custom quantity applied to buttons", buttons()[0].startswith("buy:KPIT:15:"))
+press("buy:KPIT:15:570.00:640.00:505.00")
+check("Buy button places a BUY order for 15", fc.orders[-1] == ("KPIT", 15, "BUY"))
+pos = b.load_state()["tracked_positions"]["KPIT"]
+check("buy recorded at live price, not alert price", pos["buy_price"] == 600.0)
+n = len(fc.orders); press("buy:KPIT:15", chat=999)
+check("stranger's button press is ignored", len(fc.orders) == n)
+typed("setsell KPIT 900", chat=999)
+check("stranger's command is ignored", "KPIT" not in b.load_state().get("custom_sell", {}))
+typed("setsell KPIT 900"); typed("sells")
+check("typed setsell works through chat", b.load_state()["custom_sell"]["KPIT"]["value"] == 900.0)
+
+# target / stop-loss alerts only notify, never sell
+n = len(fc.orders); st = b.load_state()
+b.check_tracked_positions(st, {"KPIT": 500.0})
+check("stop-loss sends alert only, no order", "Stop Loss Hit" in msgs[-1] and len(fc.orders) == n)
+b.check_tracked_positions(st, {"KPIT": 575.0})
+check("target 1 sends alert only, no order", "Target 1 Met" in msgs[-1] and len(fc.orders) == n)
+
+press("sell:KPIT:15")
+check("Sell button places a SELL order", fc.orders[-1] == ("KPIT", 15, "SELL"))
+check("position and custom rule cleared after sell",
+      "KPIT" not in b.load_state()["tracked_positions"] and "KPIT" not in b.load_state().get("custom_sell", {}))
+b.send_daily_summary(b.load_state())
+check("daily summary lists the buy and the sell", "Daily Summary" in msgs[-1] and msgs[-1].count("KPIT") >= 2)
+
+fc.place_order = lambda *a: (False, "rejected by broker")
+press("buy:KPIT:1")
+check("broker rejection is reported", "Order Failed" in msgs[-1])
+fc.logged_in = False
+press("buy:KPIT:1")
+check("no order when not logged in", "not logged in" in msgs[-1])
+
+# --- 7. every message carries the _Brat tag on its title line
+check("tag goes on the title line", b.tag_title("*Title*\nbody") == "*Title*\\_Brat\nbody")
+check("tag on one-line message", b.tag_title("Cancelled.") == "Cancelled.\\_Brat")
+import watchdog
+check("watchman tag", watchdog.tag_title("OK") == "OK_Brat")
+
+# --- 8. safety fixes from the code review
+b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text) or True
+import logging
+rec = logging.LogRecord("x", 40, "f", 1, "url https://api.telegram.org/bot123456:ABC_def-9/x failed", (), None)
+b.RedactToken().filter(rec)
+check("bot token is blanked in logs", "ABC_def" not in rec.msg and "bot<redacted>" in rec.msg)
+
+def client(holdings=(), net=()):
+    c = FakeClient(); c.kite.holdings = lambda: list(holdings); c.kite.positions = lambda: {"net": list(net)}
+    b.broker_client = c; return c
+row = {"tradingsymbol": "DUP", "quantity": 5, "pnl": 400.0, "last_price": 10}
+c = client([row]); b.check_and_autosell_holdings(); b.check_and_autosell_holdings()
+check("an accepted auto-sell is not sent twice", len(c.orders) == 1)
+c = client([dict(row, tradingsymbol="REJ")]); tries = []
+c.place_order = lambda *a: tries.append(a) or (False, "no CDSL authorisation")
+b.check_and_autosell_holdings(); b.check_and_autosell_holdings()
+check("a rejected auto-sell is not retried every 10s", len(tries) == 1)
+pos = {"tradingsymbol": "INTRA", "quantity": 5, "unrealised": 900.0, "last_price": 10}
+c = client(net=[dict(pos, product="MIS", exchange="NSE"), dict(pos, tradingsymbol="FNO", product="NRML", exchange="NFO")])
+b.check_and_autosell_holdings()
+check("intraday and F&O positions are left alone", c.orders == [])
+
+# a command typed while a scan is running must survive the scan's save
+if os.path.exists(b.HEARTBEAT_FILE): os.remove(b.HEARTBEAT_FILE)
+b.broker_client = None
+series = pd.Series([1.0, 2.0])
+b.get_nifty500_symbols = lambda: ["AAA"]
+b.fetch_all_live_prices = lambda s: {"AAA": 10.0}
+b.download_historical_data = lambda s: {"AAA": series}
+b.update_excel_sheets = lambda *a: None
+def fake_analyze(sym, ser, ltp, timeframe="daily"):
+    b.handle_sell_command("setsell MIDSCAN 900")
+    return {"action": "active", "data": {"Symbol": "AAA", "Timeframe": "Daily", "CMP": 10.0,
+        "Crossover Date": "2026-12-16", "Days Since Crossover": 0, "Quantity": 1, "Invested Amount": 10.0,
+        "First Target Price": 11.0, "First Target EMA": "e", "Profit T1": 1.0, "Final Target Price": 12.0,
+        "Final Target EMA": "e", "Profit Final": 2.0, "Stop Loss Price": 9.0, "Stop Loss EMA": "e", "Risk Amount": 1.0}}
+b.analyze_stock = fake_analyze
+b.send_telegram_message = lambda text, reply_markup=None: False          # Telegram is failing
+b.run_scan_cycle(b.load_state())
+st = b.load_state()
+check("sell rule typed mid-scan is not erased", "MIDSCAN" in st.get("custom_sell", {}))
+check("a failed alert will be sent again", "AAA" not in st["alerted_crossovers"]["Daily"])
+check("good scan writes the heartbeat", os.path.exists(b.HEARTBEAT_FILE))
+os.remove(b.HEARTBEAT_FILE)
+b.download_historical_data = lambda s: {}
+b.run_scan_cycle(b.load_state())
+check("scan with no data writes NO heartbeat", not os.path.exists(b.HEARTBEAT_FILE))
+
+from zerodha_client import ZerodhaClient, TokenException
+z = ZerodhaClient("k", "s", "c")
+class K:
+    access_token = "t"
+    def __init__(self, e): self.e = e
+    def margins(self): raise self.e
+z.kite = K(ConnectionError("blip")); z.logged_in = True
+check("network blip keeps the Zerodha login", z.validate_session() is True)
+z.kite = K(TokenException("expired"))
+check("expired token logs out", z.validate_session() is False)
+
+print("\nALL PASS" if ok else "\nSOME FAILED")
+sys.exit(0 if ok else 1)

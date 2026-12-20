@@ -53,7 +53,7 @@ fr = bot.format_rs
 tf = item["Timeframe"]
 msg = (
     "🧪 *TEST ALERT - sample only, not a real signal*\n\n"
-    f"📢 *New MACD {tf} Bullish Crossover Detected!*\n\n"
+    f"📢 *New {tf} Bullish Signal Detected!*\n\n"
     f"● *Stock*: **{item['Symbol']}**\n"
     f"● *CMP*: {fr(item['CMP'])}\n"
     f"● *Crossover Date*: `{item['Crossover Date']}` ({item['Days Since Crossover']} days ago)\n"
