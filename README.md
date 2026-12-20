@@ -7,17 +7,20 @@ Full rules: [PROJECT_MANIFEST.md](PROJECT_MANIFEST.md).
 
 ## Status (2026-12-21) and next steps
 
+**Verified live on the server 2026-12-21:** automatic TOTP login, fund summary, holdings and positions reads
+(`mstock_check.py`, all PASS, no orders placed). **Not yet verified live:** placing an order, the `-EQ` suffix.
+
 **Built and tested on a pretend mStock API (no real order has been sent):**
 alerts with Buy/Sell buttons, auto-sell at Rs.300 (or your own rule), daily report, watchman, mStock Type A
 broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or fully automatic TOTP, a
 "may have gone through" guard so a timed-out order is never sent twice, and a read-only live check script.
 
 **Next steps, in order:**
-1. Decide whose mStock account this is (see the warning in the manifest: auto-sell touches **every** holding).
-2. Put `MSTOCK_TOTP_SECRET` in the server `.env` yourself, restart, and run `mstock_check.py` (read-only).
-3. Ask mStock whether the server IP must be registered, and fix it if so.
-4. Send one small real order. If it is refused, change `MSTOCK_SYMBOL_SUFFIX` (`-EQ` or blank) in `.env`.
-5. Only then leave auto-sell on for the whole account.
+1. Done 2026-12-21: secret in the server `.env`, `mstock_check.py` passes (login, holdings, positions).
+2. **Decide the auto-sell rule before the market opens.** It sells EVERY holding at Rs.300 profit or more, including long-term ones. Either accept that, or limit it to shares bought through the bot (small code change), or stop the bot (`pm2 stop brat-equity-bot`).
+3. Send one small real order. If it is refused, change `MSTOCK_SYMBOL_SUFFIX` (`-EQ` or blank) in `.env`.
+4. Only then leave auto-sell on for the whole account.
+5. IP registration: the server's IP worked for reads, so it is probably not needed; confirm with mStock only if orders are refused.
 
 ## What it does
 
