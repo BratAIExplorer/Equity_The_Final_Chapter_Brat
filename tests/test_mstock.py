@@ -115,11 +115,99 @@ check("expired API key -> no login", c.verify_request_token_and_login("111111") 
 c, _ = client({("POST", "/session/token"): Resp(None, 502, "<html>bad gateway</html>")})
 check("non-JSON reply -> no login, no crash", c.verify_request_token_and_login("111111") is None)
 
-# --- 4. login, TOTP mode
-c, http = client({("POST", "/session/verifytotp"): ok_({"access_token": "TOK2"})}, auth_mode="totp")
-check("TOTP prompt makes no API call", "TOTP" in c.login_prompt() and http.calls == [])
+# --- 4. login, TOTP mode (typed code)
+c, http = client({("POST", "/session/verifytotp"): ok_({"access_token": "TOK2"}), ("POST", "/connect/login"): ok_({})}, auth_mode="totp")
+check("TOTP prompt asks for the code", "TOTP" in c.login_prompt())
+check("TOTP prompt warms the session first (avoids the cold 502)", http.paths() == ["/connect/login"])
 check("TOTP exchanged for session", c.verify_request_token_and_login("654321") == "TOK2" and c.logged_in)
-check("TOTP call sends api_key and totp", http.calls[0]["data"] == {"api_key": "KEY", "totp": "654321"})
+check("TOTP call sends api_key and totp", http.calls[-1]["data"] == {"api_key": "KEY", "totp": "654321"})
+c, http = client({}, auth_mode="totp", username="", password="")
+check("TOTP prompt without username/password makes no call", "TOTP" in c.login_prompt() and http.calls == [])
+
+# --- 4b. TOTP code maker: official RFC 6238 test values (secret "12345678901234567890", SHA-1)
+import base64
+from mstock_client import totp_now
+RFC_SECRET = base64.b32encode(b"12345678901234567890").decode()
+RFC = {59: "94287082", 1111111109: "07081804", 1111111111: "14050471",
+       1234567890: "89005924", 2000000000: "69279037", 20000000000: "65353130"}
+check("RFC 6238 vectors, 8 digits", all(totp_now(RFC_SECRET, at=t, digits=8) == v for t, v in RFC.items()))
+check("6-digit code is the last 6 of the 8-digit one", all(totp_now(RFC_SECRET, at=t) == v[-6:] for t, v in RFC.items()))
+messy = " " + RFC_SECRET[:8].lower() + "-" + RFC_SECRET[8:16].lower() + " " + RFC_SECRET[16:].lower()
+check("secret typed with spaces, dashes, lowercase still works", totp_now(messy, at=59) == "287082")
+check("code keeps its leading zero", totp_now(RFC_SECRET, at=1111111109) == "081804")
+check("code changes every 30 seconds", totp_now(RFC_SECRET, at=59) != totp_now(RFC_SECRET, at=60) and totp_now(RFC_SECRET, at=30) == totp_now(RFC_SECRET, at=59))
+try: totp_now("not base32 !!", at=59); raised = False
+except ValueError: raised = True
+check("bad secret fails with a clear error", raised)
+try:
+    import pyotp
+    check("agrees with pyotp (the library FinFlow uses)", all(totp_now(RFC_SECRET, at=t) == pyotp.TOTP(RFC_SECRET).at(t) for t in RFC))
+except ImportError:
+    print("SKIP pyotp cross-check (pyotp not installed)")
+
+# --- 4c. automatic TOTP login
+SECRET = RFC_SECRET
+def auto_client(routes, now=59, **over):
+    http = FakeHttp(routes)
+    cfg = MstockConfig(**{**CFG, "auth_mode": "totp", "totp_secret": SECRET, **over})
+    return MstockClient(cfg, http=http, clock=lambda: now), http
+AUTO_OK = {("POST", "/connect/login"): ok_({}), ("POST", "/session/verifytotp"): ok_({"access_token": "AUTOTOK"})}
+c, http = auto_client(AUTO_OK)
+check("auto-login is available with TOTP mode + secret", c.can_auto_login is True)
+tok = c.auto_login()
+check("auto-login returns the session token and logs in", tok == "AUTOTOK" and c.logged_in and c.access_token == "AUTOTOK")
+check("warm-up login comes BEFORE verifytotp", http.paths() == ["/connect/login", "/session/verifytotp"])
+check("verifytotp gets the code made from the secret", http.calls[1]["data"] == {"api_key": "KEY", "totp": "287082"})
+check("warm-up sends username and password", http.calls[0]["data"] == {"username": "U1", "password": "P1"})
+c, _ = client({}, auth_mode="otp", totp_secret=SECRET)
+check("no auto-login in OTP mode, secret or not", c.can_auto_login is False and c.auto_login() is None)
+c, _ = client({}, auth_mode="totp")
+check("no auto-login without a secret", c.can_auto_login is False and c.auto_login() is None)
+c, http = auto_client({("POST", "/connect/login"): err("busy", "MiraeException", 503), ("POST", "/session/verifytotp"): ok_({"access_token": "T3"})})
+check("a failed warm-up does not stop the login attempt", c.auto_login() == "T3")
+c, http = auto_client({("POST", "/connect/login"): ok_({}), ("POST", "/session/verifytotp"): err("Please enter correct TOTP")})
+check("rejected code -> no login, no crash", c.auto_login() is None and not c.logged_in)
+c, http = auto_client({("POST", "/session/verifytotp"): ok_({"access_token": "T4"})}, username="", password="")
+check("no username/password -> no warm-up, still tries", c.auto_login() == "T4" and http.paths() == ["/session/verifytotp"])
+c, http = auto_client({("POST", "/connect/login"): ConnectionError("down"), ("POST", "/session/verifytotp"): ConnectionError("down")})
+check("network down -> no login, no crash", c.auto_login() is None)
+shown = repr(MstockConfig(api_key="APIKEY123", username="user1", password="PASSWORD123", totp_secret=SECRET))
+check("printing the config hides secret, password and API key", SECRET not in shown and "PASSWORD123" not in shown and "APIKEY123" not in shown)
+
+# --- 4d. TOTP secret from .env
+env_t = {"MSTOCK_API_KEY": "K", "MSTOCK_AUTH_MODE": "totp", "MSTOCK_TOTP_SECRET": " " + RFC_SECRET.lower() + " ", "MSTOCK_USERNAME": "u", "MSTOCK_PASSWORD": "p"}
+cfg_t = MstockConfig.from_env(env_t)
+check("MSTOCK_TOTP_SECRET is read and tidied", cfg_t.totp_secret == RFC_SECRET)
+try: MstockConfig.from_env({**env_t, "MSTOCK_TOTP_SECRET": "!!not-base32!!"}); raised = False
+except ValueError: raised = True
+check("a bad secret stops the bot at start-up", raised)
+check("no secret -> manual TOTP still possible", MstockConfig.from_env({"MSTOCK_API_KEY": "K", "MSTOCK_AUTH_MODE": "totp"}).totp_secret == "")
+
+# --- 4f. hardening found by the adversarial review
+for bad_t in ("0", "-5", "nan", "inf"):
+    try: MstockConfig.from_env({"MSTOCK_API_KEY": "K", "MSTOCK_USERNAME": "u", "MSTOCK_PASSWORD": "p", "MSTOCK_TIMEOUT": bad_t}); raised = False
+    except ValueError: raised = True
+    check(f"MSTOCK_TIMEOUT={bad_t} is refused at start-up", raised)
+c, http = client({})
+c.logged_in = True
+for bad_q in (None, "abc", float("nan"), float("inf"), 0, -3):
+    okk, msg = c.place_order("TCS", "NSE", bad_q, "BUY")
+    check(f"bad quantity {bad_q!r} is refused, not a crash", okk is False and http.calls == [])
+okk, _ = c.place_order("", "NSE", 1, "BUY")
+check("empty symbol is refused", okk is False and http.calls == [])
+c, http = client({("GET", "/portfolio/holdings"): ok_([None, "x", {"quantity": float("inf"), "instrument_token": 11377},
+                  {"quantity": 5, "instrument_token": 11377, "average_price": 100, "last_price": float("nan")}]),
+                  ("GET", "/instruments/scriptmaster"): Resp(None, 200, SCRIPT_MASTER),
+                  ("GET", "/portfolio/positions"): ok_({"net": [None, {"tradingsymbol": "TCS", "quantity": float("nan")}]})})
+c.logged_in = True
+rows = c.holdings()
+check("malformed holdings rows are skipped, no crash", all(isinstance(r, dict) for r in rows) and all(r["pnl"] == r["pnl"] for r in rows))
+check("NaN price gives profit 0, never NaN", all(r["pnl"] == 0.0 for r in rows if r["last_price"] != r["last_price"] or r["last_price"] == 0))
+check("malformed positions rows are skipped, no crash", isinstance(c.positions()["net"], list))
+
+# --- 4e. series suffixes (-BE, -XT ...) are stripped so names match the bot's rules
+c, _ = client({})
+check("series suffixes are stripped from symbols", all(c._plain(s) == "XYZ" for s in ("XYZ", "xyz-eq", "XYZ-BE", "XYZ-XT", "XYZ-BZ")))
 
 # --- 5. session check
 c, http = logged_in({("GET", "/user/fundsummary"): ok_([{"SEG": "A"}])})
@@ -247,6 +335,50 @@ tries = [x for x in http.calls if x["path"] == "/orders/regular"]
 check("timed-out auto-sell is NOT sent a second time", len(tries) == 1)
 check("user is told to check mStock", any("UNCERTAIN" in m and "Auto-Sell Failed" in m for m in msgs))
 
+# automatic TOTP login through the bot's own login trigger
+msgs.clear()
+c, http = auto_client(AUTO_OK)
+b.broker_client = c
+st = b.load_state(); st.pop("last_login_prompt_date", None); st.pop("broker_access_token", None); b.save_state(st)
+check("bot sees that the broker can log in by itself", b.trigger_broker_login(force=False) is True)
+st = b.load_state()
+check("auto-login saves the token for restarts", st.get("broker_access_token") == "AUTOTOK" and st.get("last_login_date"))
+check("auto-login tells Telegram, names mStock, says automatic",
+      any("mStock" in m and "Successful" in m and "automatic" in m.lower() for m in msgs))
+check("no code is asked for on Telegram", not any("Reply" in m or "reply" in m for m in msgs))
+
+msgs.clear()
+bad = {("POST", "/connect/login"): ok_({}), ("POST", "/session/verifytotp"): err("Please enter correct TOTP")}
+c, http = auto_client(bad)
+b.broker_client = c
+st = b.load_state(); st.pop("last_autologin_fail_date", None); b.save_state(st)
+check("failed auto-login reports False", b.trigger_broker_login(force=False) is False)
+b.trigger_broker_login(force=False); b.trigger_broker_login(force=False)
+fails = [m for m in msgs if "Automatic" in m or "automatic" in m]
+check("a failing auto-login warns ONCE a day, not every scan", len(fails) == 1)
+check("the warning tells the user how to fix it", fails and "login" in fails[0])
+msgs.clear()
+b.trigger_broker_login(force=True)
+check("typing `login` after a failure falls back to asking for a code", any("TOTP" in m for m in msgs))
+
+# a failed morning auto-login is retried on later scans, but not more often than the minimum gap
+msgs.clear()
+c, http = auto_client(bad)
+b.broker_client = c
+b._last_autologin_try = 0.0
+b.retry_auto_login_if_needed()
+n1 = len(http.calls)
+b.retry_auto_login_if_needed()
+check("retry runs when logged out with a secret", n1 > 0)
+check("retry waits for the minimum gap (no hammering)", len(http.calls) == n1)
+b._last_autologin_try = 0.0
+c2, _ = auto_client(AUTO_OK); b.broker_client = c2
+check("retry logs in once mStock is back", b.retry_auto_login_if_needed() is True and c2.logged_in)
+c3, h3 = client({}); b.broker_client = c3
+b._last_autologin_try = 0.0
+b.retry_auto_login_if_needed()
+check("no retry without a secret", h3.calls == [])
+
 msgs.clear()
 c, http = client({("POST", "/connect/login"): ok_({}), ("POST", "/session/token"): ok_({"access_token": "NEWTOK"})})
 b.broker_client = c
@@ -258,6 +390,27 @@ check("OTP typed in Telegram logs the bot in", c.logged_in and st.get("broker_ac
 check("success message names mStock", any("mStock" in m and "Successful" in m for m in msgs))
 n = len(http.calls); b.handle_text_message({"chat": {"id": 999}, "text": "111111"})
 check("a stranger's OTP is ignored", len(http.calls) == n)
+
+# --- 10. the read-only live check script
+import mstock_check
+READ_ROUTES = {**AUTO_OK, ("GET", "/user/fundsummary"): ok_([{"SEG": "A"}]),
+               ("GET", "/portfolio/holdings"): ok_(HOLD), ("GET", "/instruments/scriptmaster"): Resp(None, 200, SCRIPT_MASTER),
+               ("GET", "/portfolio/positions"): ok_(POS)}
+out = []
+c, http = auto_client(READ_ROUTES)
+good = mstock_check.run_checks(c, say=out.append, ask=lambda _: "000000")
+text = "\n".join(out)
+check("check script passes on a healthy API", good is True and "PASS login" in text and "PASS holdings fields" in text)
+check("check script lists the holding it understood", "MAHABANK" in text and "547" in text)
+check("check script never places an order", not any(x["path"].startswith("/orders") for x in http.calls))
+check("check script prints no token, password or secret", "AUTOTOK" not in text and "P1" not in text and SECRET not in text)
+thin = [{"tradingsymbol": "X", "instrument_token": 11377, "quantity": 5, "last_price": 10}]       # no average_price
+c, _ = auto_client({**READ_ROUTES, ("GET", "/portfolio/holdings"): ok_(thin)})
+out = []; mstock_check.run_checks(c, say=out.append, ask=lambda _: "")
+check("check script flags a field mStock stopped sending", any("MISSING holdings fields: average_price" in l for l in out))
+c, _ = auto_client({**READ_ROUTES, ("POST", "/session/verifytotp"): err("Please enter correct TOTP")})
+out = []
+check("check script fails cleanly when login fails", mstock_check.run_checks(c, say=out.append, ask=lambda _: "1") is False and any("FAIL" in l for l in out))
 
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

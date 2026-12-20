@@ -5,11 +5,25 @@ with one tap (mStock by default, Zerodha optional), and sells automatically at a
 
 Full rules: [PROJECT_MANIFEST.md](PROJECT_MANIFEST.md).
 
+## Status (2026-12-21) and next steps
+
+**Built and tested on a pretend mStock API (no real order has been sent):**
+alerts with Buy/Sell buttons, auto-sell at Rs.300 (or your own rule), daily report, watchman, mStock Type A
+broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or fully automatic TOTP, a
+"may have gone through" guard so a timed-out order is never sent twice, and a read-only live check script.
+
+**Next steps, in order:**
+1. Decide whose mStock account this is (see the warning in the manifest: auto-sell touches **every** holding).
+2. Put `MSTOCK_TOTP_SECRET` in the server `.env` yourself, restart, and run `mstock_check.py` (read-only).
+3. Ask mStock whether the server IP must be registered, and fix it if so.
+4. Send one small real order. If it is refused, change `MSTOCK_SYMBOL_SUFFIX` (`-EQ` or blank) in `.env`.
+5. Only then leave auto-sell on for the whole account.
+
 ## What it does
 
 | Thing | Rule |
 |---|---|
-| When it scans | Monday to Friday, 9:15 AM to 3:30 PM IST, about every 6 minutes |
+| When it scans | Monday to Friday, 9:15 AM to 3:30 PM IST, about every 5 minutes |
 | Signal | Daily chart MACD cross, today or the previous trading day, price above 200 EMA |
 | Buy | Only when you tap Buy. Market order at the live price; quantity as shown in the alert |
 | Auto-sell | **Every** holding/position in the broker account at Rs.300 profit or more |
@@ -27,9 +41,10 @@ TELEGRAM_BOT_TOKEN=
 TELEGRAM_ADMIN_ID=          # your own numeric ID, not the bot's
 BROKER=mstock               # mstock (default) or zerodha
 MSTOCK_API_KEY=             # from trade.miraeassetmaps.in -> Trading APIs
-MSTOCK_USERNAME=
-MSTOCK_PASSWORD=
-MSTOCK_AUTH_MODE=otp        # otp (SMS code) or totp (authenticator app)
+MSTOCK_USERNAME=            # required in otp mode, recommended in totp mode
+MSTOCK_PASSWORD=            # required in otp mode, recommended in totp mode
+MSTOCK_AUTH_MODE=otp        # otp (SMS code) or totp. If TOTP is switched on in your mStock account, use totp
+MSTOCK_TOTP_SECRET=         # optional: lets the bot log in by itself (see below)
 ```
 
 The mStock API details (`MSTOCK_BASE_URL`, `MSTOCK_API_VERSION`, `MSTOCK_CHECKSUM`, `MSTOCK_PRODUCT`,
@@ -39,11 +54,28 @@ values as defaults. Change one and restart the bot; no code edit is needed. A wr
 
 ## Logging in to mStock (every trading day)
 
-mStock's token expires at midnight, so the bot asks once a day:
+mStock's token expires at midnight, so a new login is needed every trading day. Pick one:
 
-1. The bot sends "mStock Login Required" on Telegram (OTP mode: mStock texts the OTP to your phone at the same moment).
-2. You reply with the 4 to 8 digit code.
-3. The bot says "mStock Login Successful". You can type `login` at any time to start again.
+| Mode | `.env` | What you do each morning |
+|---|---|---|
+| **Automatic** (recommended) | `MSTOCK_AUTH_MODE=totp` + `MSTOCK_TOTP_SECRET=` | Nothing. The bot makes its own 6-digit code and logs in at the first scan (about 9:15 AM IST), and says "Login Successful (automatic)" on Telegram |
+| Manual TOTP | `MSTOCK_AUTH_MODE=totp`, secret left blank | Type `login`, then send the 6-digit code from your authenticator app |
+| SMS OTP | `MSTOCK_AUTH_MODE=otp` | The bot asks on Telegram, mStock texts you an OTP, you reply with it. **Does not work if TOTP is switched on in your mStock account: no SMS is ever sent** |
+
+`MSTOCK_TOTP_SECRET` is the long secret shown when TOTP was set up (letters A-Z and digits 2-7), **not** the
+6-digit code. Treat it like a password: with it and the API key anyone can log in as you. It lives only in
+`.env` on the server (never in GitHub), and the bot never prints it.
+
+If the automatic login fails the bot warns you **once a day**, keeps retrying on each scan, and `login` falls
+back to asking for the code. mStock is often in maintenance on weekends (login returns 403, 502 or 503): do not
+change keys because of that, just retry on Monday.
+
+Before trusting it with money, run the read-only check on the server. It logs in and shows what the bot would
+see, and flags any field mStock stopped sending. It places **no** orders:
+
+```bash
+.venv/bin/python mstock_check.py
+```
 
 ## Updating the server from GitHub
 
@@ -110,7 +142,7 @@ not check the broker login or the auto-sell thread.
 
 ```bash
 python tests/test_bot.py
-python tests/test_mstock.py
+python tests/test_mstock.py     # mStock client, TOTP code maker (official RFC 6238 values), auto-login, check script
 python tests/test_watchdog.py
 ```
 

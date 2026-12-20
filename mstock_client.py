@@ -5,11 +5,17 @@ API docs: https://tradingapi.miraeassetmaps.in/docs/v1/typeA/User/
 Every API detail (base URL, version, product, symbol suffix ...) is read from .env, see MstockConfig.from_env.
 The public methods match zerodha_client.ZerodhaClient, so the bot does not care which broker is behind it.
 """
+import base64
+import binascii
 import csv
+import hashlib
+import hmac
 import io
 import logging
+import math
+import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import requests
 
@@ -17,6 +23,7 @@ logger = logging.getLogger("MstockClient")
 
 SCRIPT_MASTER_RETRY_SECONDS = 300   # after a failed download, wait this long before trying again
 UNCERTAIN_PREFIX = "UNCERTAIN:"      # an order result that starts with this may have been placed; never auto-retry it
+SERIES_SUFFIXES = ("-EQ", "-BE", "-XT", "-RR", "-BL", "-BZ")   # NSE series tags that can trail a symbol
 
 
 class MstockError(Exception):
@@ -33,16 +40,37 @@ class MstockReplyError(MstockError):
 
 def _num(value, default=0.0):
     try:
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else default   # NaN / inf from the API count as "missing"
     except (TypeError, ValueError):
         return default
 
 
+def clean_totp_secret(secret):
+    """Authenticator secrets are shown in groups, in any case: drop spaces and dashes, upper-case."""
+    return "".join((secret or "").split()).replace("-", "").upper()
+
+
+def totp_now(secret, at=None, digits=6, step=30):
+    """The code an authenticator app shows (RFC 6238, SHA-1). Raises ValueError if the secret is not base32."""
+    clean = clean_totp_secret(secret)
+    try:
+        key = base64.b32decode(clean + "=" * (-len(clean) % 8))
+    except (binascii.Error, ValueError):
+        raise ValueError("The TOTP secret is not valid base32 (letters A-Z and digits 2-7 only).")
+    counter = int((time.time() if at is None else at) // step)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    number = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(number).zfill(digits)
+
+
 @dataclass(frozen=True)
 class MstockConfig:
-    api_key: str
+    api_key: str = field(repr=False)            # repr=False: printing the config must never show a secret
     username: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
+    totp_secret: str = field(default="", repr=False)   # lets the bot make its own TOTP code (auto-login)
     auth_mode: str = "otp"                      # otp | totp
     base_url: str = "https://api.miraeassetmaps.in/openapi/typea"
     api_version: str = "1"
@@ -66,16 +94,25 @@ class MstockConfig:
             timeout = float(get("MSTOCK_TIMEOUT", "15"))
         except ValueError:
             raise ValueError("MSTOCK_TIMEOUT must be a number of seconds")
+        if not (math.isfinite(timeout) and timeout > 0):
+            raise ValueError("MSTOCK_TIMEOUT must be more than 0 seconds")
 
         api_key = get("MSTOCK_API_KEY", "")
         username = get("MSTOCK_USERNAME", "")
         password = get("MSTOCK_PASSWORD", "")
         if not api_key or (auth_mode == "otp" and not (username and password)):
             return None
+        totp_secret = clean_totp_secret(env.get("MSTOCK_TOTP_SECRET"))
+        if totp_secret:
+            try:
+                totp_now(totp_secret, at=0)
+            except ValueError:
+                raise ValueError("MSTOCK_TOTP_SECRET is not valid base32. Copy the secret shown when TOTP was enabled "
+                                 "(not a 6-digit code).")
         # a blank suffix is a valid choice, so read it raw
         suffix = env.get("MSTOCK_SYMBOL_SUFFIX")
         return cls(
-            api_key=api_key, username=username, password=password, auth_mode=auth_mode,
+            api_key=api_key, username=username, password=password, totp_secret=totp_secret, auth_mode=auth_mode,
             base_url=get("MSTOCK_BASE_URL", cls.base_url).rstrip("/"),
             api_version=get("MSTOCK_API_VERSION", cls.api_version),
             checksum=get("MSTOCK_CHECKSUM", cls.checksum),
@@ -89,9 +126,10 @@ class MstockConfig:
 class MstockClient:
     name = "mStock"
 
-    def __init__(self, config, http=requests):
+    def __init__(self, config, http=requests, clock=time.time):
         self.cfg = config
         self.http = http
+        self._clock = clock             # tests set this to a fixed time
         self.access_token = None
         self.logged_in = False
         self._tickers = None            # instrument_token -> NSE ticker, loaded on first use
@@ -128,9 +166,31 @@ class MstockClient:
     def initialize_client(self):
         return True
 
+    @property
+    def can_auto_login(self):
+        return self.cfg.auth_mode == "totp" and bool(self.cfg.totp_secret)
+
+    def _warm_up(self):
+        """mStock often answers 502 when /session/verifytotp is hit cold; calling /connect/login first avoids it
+        (found in FinFlow's notes). Best effort: if it fails we still try the real login."""
+        if not (self.cfg.username and self.cfg.password):
+            return
+        try:
+            self._call("POST", "/connect/login", {"username": self.cfg.username, "password": self.cfg.password}, auth=False)
+        except Exception as e:
+            logger.warning(f"mStock warm-up login did not succeed (continuing): {e}")
+
+    def auto_login(self):
+        """Log in with no human: make the TOTP code from the secret. Returns the token, or None."""
+        if not self.can_auto_login:
+            return None
+        self._warm_up()
+        return self.verify_request_token_and_login(totp_now(self.cfg.totp_secret, at=self._clock()))
+
     def login_prompt(self):
         """Start a login and return the Telegram text that asks for the code, or None if it failed."""
         if self.cfg.auth_mode == "totp":
+            self._warm_up()
             self.awaiting_code = True
             return ("🔑 *mStock Login Required*\n\n"
                     "Open your authenticator app and reply here with the current *6-digit TOTP code*.")
@@ -190,23 +250,25 @@ class MstockClient:
 
     # ---- orders ---------------------------------------------------------------------------
     def _plain(self, symbol):
+        """The bare ticker: strips the configured suffix and NSE series tags such as -EQ or -BE."""
         symbol = symbol.strip().upper()
-        suffix = self.cfg.symbol_suffix.upper()
-        if suffix and symbol.endswith(suffix):
-            symbol = symbol[:-len(suffix)]
-        elif symbol.endswith("-EQ"):
-            symbol = symbol[:-3]
+        for suffix in (self.cfg.symbol_suffix.upper(),) + SERIES_SUFFIXES:
+            if suffix and symbol.endswith(suffix):
+                return symbol[:-len(suffix)]
         return symbol
 
     def place_order(self, symbol, exchange, qty, side):
         """Market order, product from .env (CNC by default)."""
         if not self.logged_in:
             return False, "mStock client is not logged in."
-        side = side.upper()
+        side = str(side or "").upper()
         if side not in ("BUY", "SELL"):
             return False, f"Unknown order side {side!r}."
-        if int(qty) <= 0:
-            return False, "Quantity must be positive."
+        qty = int(_num(qty))        # NaN, inf, None, text -> 0
+        if qty <= 0:
+            return False, "Quantity must be a whole number above zero."
+        if not self._plain(str(symbol or "")):
+            return False, "Order has no stock symbol."
         order = {
             "tradingsymbol": self._plain(symbol) + self.cfg.symbol_suffix,
             "exchange": exchange.upper(),
@@ -269,6 +331,8 @@ class MstockClient:
     def holdings(self):
         out = []
         for h in self._call("GET", "/portfolio/holdings") or []:
+            if not isinstance(h, dict):
+                continue
             qty = int(_num(h.get("quantity")))
             if qty <= 0:
                 continue
@@ -284,6 +348,8 @@ class MstockClient:
     def positions(self):
         net = []
         for p in ((self._call("GET", "/portfolio/positions") or {}).get("net")) or []:
+            if not isinstance(p, dict):
+                continue
             qty = int(_num(p.get("quantity")))
             average, last = _num(p.get("average_price")), _num(p.get("last_price"))
             net.append({"tradingsymbol": self._plain(p.get("tradingsymbol") or ""),

@@ -1038,7 +1038,9 @@ def run_scan_cycle(state):
         if not broker_client.validate_session():
             logger.warning("Broker session expired during scan cycle.")
             trigger_broker_login(force=False)
-            
+    else:
+        retry_auto_login_if_needed()
+
     # 1. Fetch symbols
     symbols = get_nifty500_symbols()
     if not symbols:
@@ -1224,14 +1226,61 @@ def is_market_hours():
     
     return start_time <= current_time <= end_time
 
+# Remember the broker session so a restart can reuse it
+def save_broker_login(access_token):
+    with STATE_LOCK:
+        state = load_state()
+        state["broker_access_token"] = access_token
+        state["last_login_date"] = datetime.datetime.now(IST).strftime('%Y-%m-%d')
+        save_state(state)
+    logger.info(f"Successfully cached {broker_client.name} access token in state.")
+
+# After a failed automatic login the session stays logged out; try again on later scans, not faster than this
+AUTOLOGIN_RETRY_SECONDS = 600
+_last_autologin_try = 0.0
+
+def retry_auto_login_if_needed():
+    global _last_autologin_try
+    if not (broker_client and getattr(broker_client, "can_auto_login", False)) or broker_client.logged_in:
+        return False
+    if time.time() - _last_autologin_try < AUTOLOGIN_RETRY_SECONDS:
+        return False
+    _last_autologin_try = time.time()
+    return trigger_broker_login(force=False)
+
+# Log in with no human when the broker can make its own login code (mStock TOTP + secret in .env)
+def try_auto_login():
+    token = broker_client.auto_login()
+    if not token:
+        return False
+    save_broker_login(token)
+    send_telegram_message(f"✅ *{broker_client.name} Login Successful!* Session is active (automatic).")
+    return True
+
 # Trigger login sequence to prompt for broker login on Telegram
 def trigger_broker_login(force=False):
     global broker_client
-    
+
     # Load state to check daily limit
     state = load_state()
     today_str = datetime.datetime.now(IST).strftime('%Y-%m-%d')
-    
+
+    if broker_client and getattr(broker_client, "can_auto_login", False):
+        if try_auto_login():
+            return True
+        if not force:
+            # Warn once a day, not on every scan, then wait for the next scan to try again
+            state = load_state()   # fresh copy: the login attempt took a while, a command may have been saved meanwhile
+            if state.get("last_autologin_fail_date") != today_str:
+                state["last_autologin_fail_date"] = today_str
+                save_state(state)
+                send_telegram_message(
+                    f"⚠️ *{broker_client.name} automatic login failed*\n"
+                    "The bot will keep trying on each scan. mStock is often in maintenance at weekends.\n"
+                    "👉 Send `login` to enter the code yourself."
+                )
+            return False
+
     if not force:
         last_login_prompt_date = state.get("last_login_prompt_date")
         if last_login_prompt_date == today_str:
@@ -1250,9 +1299,11 @@ def trigger_broker_login(force=False):
     if msg:
         send_telegram_message(msg)
 
-        # Save today's date as the last prompt date
-        state["last_login_prompt_date"] = today_str
-        save_state(state)
+        # Save today's date as the last prompt date (fresh copy: login_prompt made network calls)
+        with STATE_LOCK:
+            state = load_state()
+            state["last_login_prompt_date"] = today_str
+            save_state(state)
         return True
     else:
         send_telegram_message(f"❌ Failed to start the {broker_client.name} login. Send `login` to try again.")
@@ -1499,12 +1550,7 @@ def handle_text_message(message):
         access_token = broker_client.verify_request_token_and_login(text)
         if access_token:
             send_telegram_message(f"✅ *{name} Login Successful!* Session is active.")
-            # Cache the session token to the state
-            state = load_state()
-            state["broker_access_token"] = access_token
-            state["last_login_date"] = datetime.datetime.now(IST).strftime('%Y-%m-%d')
-            save_state(state)
-            logger.info(f"Successfully cached {name} access token in state.")
+            save_broker_login(access_token)
         else:
             send_telegram_message(f"❌ *{name} Login Failed*. Ensure the code is fresh and try again or send `login` to start a new login.")
     elif text.lower() == "login":
