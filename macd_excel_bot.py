@@ -823,12 +823,18 @@ def send_daily_summary(state, record=True):
     
     if broker_client and broker_client.logged_in:
         try:
+            positions_data = broker_client.positions()
+            sold_left = sold_today_qty(positions_data)   # sold today: take off the holdings rows below
+
             # Holdings
             holdings = broker_client.holdings()
             for h in holdings:
                 symbol = h["tradingsymbol"]
-                qty = h["quantity"]
-                pnl = h.get("pnl", 0.0)
+                held = h["quantity"]
+                gone = min(held, sold_left.get(symbol, 0))
+                sold_left[symbol] = sold_left.get(symbol, 0) - gone   # a stock can come in more than one row
+                qty = held - gone
+                pnl = h.get("pnl", 0.0) * qty / held if held > 0 else 0.0
                 last_price = h.get("last_price", 0.0)
                 value = qty * last_price
                 
@@ -838,7 +844,6 @@ def send_daily_summary(state, record=True):
                     portfolio_details += f"• **{symbol}** (Holding): {qty} Qty | P&L: {format_rs(pnl)}\n"
                     
             # Positions
-            positions_data = broker_client.positions()
             net_positions = positions_data.get("net", [])
             for pos in net_positions:
                 symbol = pos["tradingsymbol"]
@@ -953,6 +958,15 @@ def handle_sell_command(text):
         return
     send_telegram_message("Use: `setsell SYMBOL 800` (profit), `setsell SYMBOL @4200` (price), `clearsell SYMBOL`, or `sells`.")
 
+def sold_today_qty(positions_data):
+    """Shares of each holding sold today: they show as a negative CNC NSE position, while the
+    holdings list still shows them until settlement."""
+    sold = {}
+    for pos in positions_data.get("net", []):
+        if pos.get("product", "CNC") == "CNC" and pos.get("exchange", "NSE") == "NSE" and pos["quantity"] < 0:
+            sold[pos["tradingsymbol"]] = sold.get(pos["tradingsymbol"], 0) - pos["quantity"]
+    return sold
+
 def autosell_failed_text(kind, symbol, qty, msg):
     """Telegram text for an auto-sell that did not clearly go through: headline, what happened, what next."""
     if msg.startswith("UNCERTAIN:"):
@@ -977,10 +991,7 @@ def check_and_autosell_holdings():
         # Shares of a holding already sold today show up as a negative CNC position, while the
         # holdings list still shows them until settlement. Read positions first so they are not sold twice.
         positions_data = broker_client.positions()
-        sold_today = {}
-        for pos in positions_data.get("net", []):
-            if pos.get("product", "CNC") == "CNC" and pos.get("exchange", "NSE") == "NSE" and pos["quantity"] < 0:
-                sold_today[pos["tradingsymbol"]] = sold_today.get(pos["tradingsymbol"], 0) - pos["quantity"]
+        sold_today = sold_today_qty(positions_data)
 
         # 1. Scan Holdings (multi-day settled positions)
         holdings = broker_client.holdings()
