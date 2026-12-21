@@ -125,8 +125,9 @@ not check the broker login or the auto-sell thread.
 
 ## Safety behaviour
 
-- Auto-sell sends **one** order per stock per day. A rejected order is retried after 10 minutes.
+- Auto-sell sends **one** order per stock per day. A rejected order is retried after 10 minutes, **at most 2 tries per stock per day**; the 2nd rejection alert says the bot is giving up for today. (The count resets if the bot restarts.)
 - Shares already sold today (they stay in holdings until settlement) are not sold again: auto-sell sells holding quantity minus today's sold quantity.
+- The Daily Summary does not list shares already sold today either.
 - If mStock's reply can't be read, the order may have gone through: the alert says **UNCLEAR**, and it is not retried that day.
 - Alert headlines: ✅ *Auto-Sell SENT* (sent, not yet filled) · ❌ *Auto-Sell NOT done* (reason + retry in 10 min) · ⚠️ *Auto-Sell UNCLEAR* (check the app, no retry).
 - "Sell order sent" does not mean filled. **Check your broker app.** An order accepted but not filled is not retried that day.
