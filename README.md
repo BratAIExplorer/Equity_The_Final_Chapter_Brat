@@ -32,6 +32,7 @@ broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or f
 | Auto-sell | **Every** holding/position in the broker account at Rs.300 profit or more |
 | Your own sell rule | `setsell TCS 800` (profit), `setsell TCS @4200` (price), `clearsell TCS`, `sells` |
 | Daily report | 3:45 PM IST: today's buys and sells, total booked profit, open holdings |
+| Menu buttons (bottom of chat) | 📊 Check Status, 📈 Daily Summary, 🎯 Sell Rules, 🔑 Login. Read-only: they never buy or sell. Send `menu` if the buttons are hidden. |
 
 Without broker details it only sends alerts: buttons and typed commands do nothing.
 
