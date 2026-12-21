@@ -38,6 +38,17 @@ class MstockReplyError(MstockError):
     """mStock answered, but not with JSON we can read: we cannot tell what it did with the request."""
 
 
+def _shape(body):
+    """Short, secret-free outline of a reply (its type, keys and status) so an odd reply can be diagnosed."""
+    if isinstance(body, list):
+        first = body[0] if body else None
+        inner = f", first item keys {sorted(first)[:10]}" if isinstance(first, dict) else ""
+        return f"a list of {len(body)}{inner}"
+    if isinstance(body, dict):
+        return f"keys {sorted(body)[:10]}, status {str(body.get('status'))[:20]!r}"
+    return f"a {type(body).__name__}"
+
+
 def _num(value, default=0.0):
     try:
         number = float(value)
@@ -160,6 +171,11 @@ class MstockClient:
             raise MstockReplyError(f"Reply was not JSON (HTTP {resp.status_code})")
         if isinstance(body, dict) and body.get("status") == "success":
             return body.get("data")
+        # HTTP 200 that is neither "success" nor a clear "error" with a reason: we cannot tell what mStock did.
+        # For an order this means it may have gone through, so it must not be retried (place_order -> UNCERTAIN).
+        has_reason = isinstance(body, dict) and body.get("status") == "error" and body.get("message")
+        if resp.status_code == 200 and not has_reason:
+            raise MstockReplyError(f"unclear reply, HTTP 200, {_shape(body)}")
         self._raise_for_error(body, resp.status_code)
 
     # ---- login ----------------------------------------------------------------------------

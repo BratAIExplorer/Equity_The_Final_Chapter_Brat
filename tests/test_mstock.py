@@ -252,6 +252,13 @@ for label, route in (("timeout", _rq.Timeout("slow")), ("dropped connection", Co
     c, _ = logged_in(order_routes(route))
     good, msg = c.place_order("TCS", "NSE", 1, "SELL")
     check(f"{label} on an order is marked UNCERTAIN, not plain failure", good is False and msg.startswith("UNCERTAIN:") and "Check your mStock app" in msg)
+# the 21-Dec "Auto-Sell Failed: HTTP 200" bug: mStock said HTTP 200 but not in a shape we read
+for label, body in (("no message", {"status": "error", "data": None}), ("odd status", {"status": "Success", "data": {"order_id": "5"}}),
+                    ("a list", [{"status": "success", "data": {"order_id": "5"}}]), ("empty dict", {})):
+    c, _ = logged_in(order_routes(Resp(body, 200)))
+    good, msg = c.place_order("TCS", "NSE", 1, "SELL")
+    check(f"HTTP 200 with {label} is UNCERTAIN, and says what came back", good is False and msg.startswith("UNCERTAIN:")
+          and "HTTP 200" in msg and ("list" in msg or "keys" in msg))
 c, _ = logged_in(order_routes(err("RMS: FUND LIMIT INSUFFICIENT")))
 check("a clear rejection is NOT marked uncertain", not c.place_order("TCS", "NSE", 1, "BUY")[1].startswith("UNCERTAIN"))
 c, _ = logged_in(order_routes(err("Invalid request.", "TokenException", 401)))
@@ -334,6 +341,22 @@ b.check_and_autosell_holdings()
 tries = [x for x in http.calls if x["path"] == "/orders/regular"]
 check("timed-out auto-sell is NOT sent a second time", len(tries) == 1)
 check("user is told to check mStock", any("UNCERTAIN" in m and "Auto-Sell Failed" in m for m in msgs))
+
+# same for an unreadable HTTP 200 reply (the 21-Dec bug): one try only, never a second sell
+msgs.clear()
+c, http = logged_in({
+    ("GET", "/portfolio/holdings"): ok_(HOLD), ("GET", "/instruments/scriptmaster"): Resp(None, 200, SCRIPT_MASTER),
+    ("GET", "/portfolio/positions"): ok_({"net": [], "day": None}),
+    ("POST", "/orders/regular"): Resp({"status": "error", "data": None}, 200)})
+b.broker_client = c
+st = b.load_state(); st.get("autosell_sent", {}).pop("MAHABANK", None); b.save_state(st)
+b.sell_retry_after.clear()
+b.check_and_autosell_holdings()
+b.sell_retry_after.clear()
+b.check_and_autosell_holdings()
+tries = [x for x in http.calls if x["path"] == "/orders/regular"]
+check("unreadable HTTP 200 auto-sell is NOT sent a second time", len(tries) == 1)
+check("user is told to check mStock after an unreadable reply", any("UNCERTAIN" in m and "Check your mStock app" in m for m in msgs))
 
 # automatic TOTP login through the bot's own login trigger
 msgs.clear()
