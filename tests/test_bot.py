@@ -187,6 +187,30 @@ fc.logged_in = False
 press("buy:KPIT:1")
 check("no order when not logged in", "not logged in" in msgs[-1])
 
+# --- 6b. bottom menu buttons are read-only
+fc.logged_in = True; fc.place_order = lambda *a: fc.orders.append(a) or (True, "ok")
+n_orders = len(fc.orders)
+summary_before = b.load_state().get("last_summary_date")
+st = b.load_state(); st["waiting_for_custom_qty"] = {"symbol": "KPIT", "message_id": 5, "t1": 1, "t2": 2, "sl": 0.5}; b.save_state(st)
+typed(b.MENU_STATUS)
+check("Status button shows status", "Bot Status" in msgs[-1] and "logged in" in msgs[-1])
+check("menu tap is not read as a custom quantity", "waiting_for_custom_qty" in b.load_state())
+st = b.load_state(); del st["waiting_for_custom_qty"]; b.save_state(st)
+_send = b.send_telegram_message
+b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text) or True   # a real send succeeds
+typed(b.MENU_SUMMARY)
+b.send_telegram_message = _send
+check("Summary button sends summary", "Daily Summary" in msgs[-1])
+check("on-demand summary does not cancel the 3:45 PM one", b.load_state().get("last_summary_date") == summary_before)
+typed(b.MENU_RULES)
+check("Sell Rules button lists rules", "sell" in msgs[-1].lower())
+typed("/start")
+check("/start shows the menu", "Menu" in msgs[-1])
+typed(b.MENU_STATUS, chat=999); m = len(msgs)
+check("menu buttons place no orders", len(fc.orders) == n_orders)
+check("menu keyboard has no order words",
+      not any(w in json.dumps(b.MENU_KEYBOARD).lower() for w in ("buy", "sell 1", "order")))
+
 # --- 7. every message carries the _Brat tag on its title line
 check("tag goes on the title line", b.tag_title("*Title*\nbody") == "*Title*\\_Brat\nbody")
 check("tag on one-line message", b.tag_title("Cancelled.") == "Cancelled.\\_Brat")

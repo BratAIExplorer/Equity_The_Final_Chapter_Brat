@@ -777,7 +777,8 @@ def log_daily_trade(action, symbol, qty, price_or_pnl):
         logger.error(f"Error logging daily trade: {e}")
 
 # Compile and send the daily summary report to Telegram
-def send_daily_summary(state):
+def send_daily_summary(state, record=True):
+    """record=False: on-demand (menu button). Does not mark today's 3:45 PM summary as sent."""
     global broker_client
     now = datetime.datetime.now(IST)
     today_str = now.strftime('%Y-%m-%d')
@@ -864,6 +865,8 @@ def send_daily_summary(state):
         
     # Send message
     success = send_telegram_message(msg)
+    if success and not record:
+        return
     if success:
         state["last_summary_date"] = today_str
         save_state(state)
@@ -1480,7 +1483,11 @@ def handle_text_message(message):
     
     if str(chat_id) != str(TELEGRAM_ADMIN_ID):
         return
-        
+
+    # Bottom menu buttons (read-only); handled first so a tap never counts as a custom quantity
+    if handle_menu_button(text):
+        return
+
     # Check if we are waiting for a custom quantity
     state = load_state()
     waiting = state.get("waiting_for_custom_qty")
@@ -1555,6 +1562,59 @@ def handle_text_message(message):
             send_telegram_message(f"❌ *{name} Login Failed*. Ensure the code is fresh and try again or send `login` to start a new login.")
     elif text.lower() == "login":
         trigger_broker_login(force=True)
+
+# Bottom menu buttons. READ-ONLY: none of them places, changes or cancels an order.
+MENU_STATUS = "📊 Check Status"
+MENU_SUMMARY = "📈 Daily Summary"
+MENU_RULES = "🎯 Sell Rules"
+MENU_LOGIN = "🔑 Login"
+MENU_KEYBOARD = {
+    "keyboard": [[{"text": MENU_STATUS}, {"text": MENU_SUMMARY}],
+                 [{"text": MENU_RULES}, {"text": MENU_LOGIN}]],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
+def send_status():
+    """Plain health check: login, market, last scan, sell rules. Reads only."""
+    lines = ["📊 *Bot Status*", ""]
+    if broker_client:
+        lines.append(f"🔌 {broker_client.name}: " + ("✅ logged in" if broker_client.logged_in else "❌ NOT logged in (tap 🔑 Login)"))
+    else:
+        lines.append("🔌 Broker: ❌ disabled (check .env)")
+    lines.append("🕘 Market: " + ("open" if is_market_hours() else "closed"))
+    try:
+        with open(HEARTBEAT_FILE) as f:
+            last = datetime.datetime.fromisoformat(f.read().strip()).astimezone(IST)
+        lines.append(f"🔍 Last good scan: {last.strftime('%b %d, %I:%M %p')} IST")
+    except Exception:
+        lines.append("🔍 Last good scan: none yet")
+    state = load_state()
+    today = datetime.datetime.now(IST).strftime('%Y-%m-%d')
+    sold_today = [s for s, d in state.get("autosell_sent", {}).items() if d == today]
+    lines.append(f"🎯 Auto-sell: Rs.{DEFAULT_SELL_PROFIT:.0f} profit default, {len(state.get('custom_sell', {}))} custom rule(s)")
+    lines.append(f"💸 Auto-sells sent today: {len(sold_today)}" + (f" ({', '.join(sold_today)})" if sold_today else ""))
+    lines.append(f"📌 Tracked buys: {len(state.get('tracked_positions', {}))}")
+    send_telegram_message("\n".join(lines), reply_markup=MENU_KEYBOARD)
+
+def handle_menu_button(text):
+    """Returns True if text was a menu button (or /start, menu). Read-only actions only."""
+    if text in ("/start", "/menu") or text.lower() == "menu":
+        send_telegram_message("📋 *Menu*\nUse the buttons below. They only show information; they never buy or sell.", reply_markup=MENU_KEYBOARD)
+    elif text == MENU_STATUS:
+        send_status()
+    elif text == MENU_SUMMARY:
+        send_daily_summary(load_state(), record=False)
+    elif text == MENU_RULES:
+        handle_sell_command("sells")
+    elif text == MENU_LOGIN:
+        if broker_client:
+            trigger_broker_login(force=True)
+        else:
+            send_telegram_message("❌ Broker is disabled. Check the .env settings.")
+    else:
+        return False
+    return True
 
 # Background Telegram listener thread
 def telegram_listener_thread():
@@ -1647,7 +1707,7 @@ def main():
         autosell_thread.start()
         
         # Send Bot Start Notification
-        send_telegram_message("🤖 *MACD Crossover Scanner Bot Started Online*")
+        send_telegram_message("🤖 *MACD Crossover Scanner Bot Started Online*", reply_markup=MENU_KEYBOARD)
         
         # Check if we have a saved token in state
         saved_token = state.get("broker_access_token")
