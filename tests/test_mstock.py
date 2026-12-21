@@ -358,6 +358,22 @@ tries = [x for x in http.calls if x["path"] == "/orders/regular"]
 check("unreadable HTTP 200 auto-sell is NOT sent a second time", len(tries) == 1)
 check("user is told to check mStock after an unreadable reply", any("UNCERTAIN" in m and "Check your mStock app" in m for m in msgs))
 
+# the 21-Dec root cause: holding already sold today (shows as -qty CNC position) must not be sold again
+def sold_today_run(sold_qty):
+    c, http = logged_in({
+        ("GET", "/portfolio/holdings"): ok_(HOLD), ("GET", "/instruments/scriptmaster"): Resp(None, 200, SCRIPT_MASTER),
+        ("GET", "/portfolio/positions"): ok_({"net": [{"tradingsymbol": "MAHABANK-EQ", "exchange": "NSE", "product": "CNC",
+                                                       "quantity": -sold_qty, "average_price": 80, "last_price": 84.7}], "day": None}),
+        ("POST", "/orders/regular"): ok_({"order_id": "78"})})
+    b.broker_client = c
+    st = b.load_state(); st.get("autosell_sent", {}).pop("MAHABANK", None); b.save_state(st)
+    b.sell_retry_after.clear()
+    b.check_and_autosell_holdings()
+    return [x for x in http.calls if x["path"] == "/orders/regular"]
+check("holding fully sold earlier today is NOT sold again", sold_today_run(10) == [])
+part = sold_today_run(4)
+check("holding partly sold today: only the rest is sold", len(part) == 1 and part[0]["data"]["quantity"] == "6")
+
 # automatic TOTP login through the bot's own login trigger
 msgs.clear()
 c, http = auto_client(AUTO_OK)

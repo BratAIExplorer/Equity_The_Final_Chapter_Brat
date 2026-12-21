@@ -961,12 +961,21 @@ def check_and_autosell_holdings():
     processed_sells = set()
     
     try:
+        # Shares of a holding already sold today show up as a negative CNC position, while the
+        # holdings list still shows them until settlement. Read positions first so they are not sold twice.
+        positions_data = broker_client.positions()
+        sold_today = {}
+        for pos in positions_data.get("net", []):
+            if pos.get("product", "CNC") == "CNC" and pos.get("exchange", "NSE") == "NSE" and pos["quantity"] < 0:
+                sold_today[pos["tradingsymbol"]] = sold_today.get(pos["tradingsymbol"], 0) - pos["quantity"]
+
         # 1. Scan Holdings (multi-day settled positions)
         holdings = broker_client.holdings()
         for holding in holdings:
             symbol = holding["tradingsymbol"]
-            qty = holding["quantity"]
-            pnl = holding.get("pnl", 0.0)
+            held = holding["quantity"]
+            qty = held - sold_today.get(symbol, 0)     # only what is still free to sell
+            pnl = holding.get("pnl", 0.0) * qty / held if held > 0 and qty > 0 else 0.0
             
             if qty > 0 and symbol not in processed_sells and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, holding.get("last_price", 0.0)):
                 logger.info(f"🤖 Auto-sell trigger (Holding): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
@@ -993,7 +1002,6 @@ def check_and_autosell_holdings():
                     send_telegram_message(f"❌ *Auto-Sell Failed* for holding {symbol}: `{msg}`")
 
         # 2. Scan Positions (same-day open positions)
-        positions_data = broker_client.positions()
         net_positions = positions_data.get("net", [])
         for pos in net_positions:
             symbol = pos["tradingsymbol"]
