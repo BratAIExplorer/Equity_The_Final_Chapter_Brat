@@ -340,7 +340,7 @@ b.sell_retry_after.clear()                      # pretend the 10-minute wait is 
 b.check_and_autosell_holdings()
 tries = [x for x in http.calls if x["path"] == "/orders/regular"]
 check("timed-out auto-sell is NOT sent a second time", len(tries) == 1)
-check("user is told to check mStock", any("UNCERTAIN" in m and "Auto-Sell Failed" in m for m in msgs))
+check("user is told to check mStock", any("UNCERTAIN" in m and "Auto-Sell UNCLEAR: MAHABANK" in m and "NOT try again today" in m for m in msgs))
 
 # same for an unreadable HTTP 200 reply (the 21-Dec bug): one try only, never a second sell
 msgs.clear()
@@ -372,6 +372,17 @@ def sold_today_run(sold_qty):
     return [x for x in http.calls if x["path"] == "/orders/regular"]
 check("holding fully sold earlier today is NOT sold again", sold_today_run(10) == [])
 part = sold_today_run(4)
+msgs.clear()
+c, http = logged_in({
+    ("GET", "/portfolio/holdings"): ok_(HOLD), ("GET", "/instruments/scriptmaster"): Resp(None, 200, SCRIPT_MASTER),
+    ("GET", "/portfolio/positions"): ok_({"net": [], "day": None}),
+    ("POST", "/orders/regular"): err("RMS: SCRIP LIMIT INSUFFICIENT BY-10 AND AVAILABLE QTY IS - 0", "InputException")})
+b.broker_client = c
+st = b.load_state(); st.get("autosell_sent", {}).pop("MAHABANK", None); b.save_state(st)
+b.sell_retry_after.clear()
+b.check_and_autosell_holdings()
+check("a clear rejection alert has a headline, the reason and the next step",
+      any("Auto-Sell NOT done: MAHABANK" in m and "SCRIP LIMIT" in m and "nothing was sold" in m and "10 minutes" in m for m in msgs))
 check("holding partly sold today: only the rest is sold", len(part) == 1 and part[0]["data"]["quantity"] == "6")
 
 # automatic TOTP login through the bot's own login trigger

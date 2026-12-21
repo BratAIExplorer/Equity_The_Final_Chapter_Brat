@@ -950,6 +950,16 @@ def handle_sell_command(text):
         return
     send_telegram_message("Use: `setsell SYMBOL 800` (profit), `setsell SYMBOL @4200` (price), `clearsell SYMBOL`, or `sells`.")
 
+def autosell_failed_text(kind, symbol, qty, msg):
+    """Telegram text for an auto-sell that did not clearly go through: headline, what happened, what next."""
+    if msg.startswith("UNCERTAIN:"):
+        return (f"⚠️ *Auto-Sell UNCLEAR: {symbol}* ({kind}, {qty} shares)\n\n"
+                f"● *What happened*: `{msg}`\n"
+                f"● *Next*: the bot will NOT try again today. Check your {broker_client.name} app to see if it sold.")
+    return (f"❌ *Auto-Sell NOT done: {symbol}* ({kind}, {qty} shares)\n\n"
+            f"● *Reason*: `{msg}`\n"
+            f"● *Next*: nothing was sold. The bot tries again in {SELL_RETRY_MINUTES} minutes.")
+
 @_locked
 def check_and_autosell_holdings():
     global broker_client
@@ -986,7 +996,7 @@ def check_and_autosell_holdings():
                 if success:
                     log_daily_trade("sell", symbol, qty, pnl)
                     send_telegram_message(
-                        f"🤖 *Auto-Sell Triggered (Holding)!*\n\n"
+                        f"✅ *Auto-Sell SENT: {symbol}* (holding)\n\n"
                         f"● *Stock*: **{symbol}**\n"
                         f"● *Quantity*: {qty}\n"
                         f"● *Profit Booked*: {format_rs(pnl)}\n"
@@ -999,7 +1009,7 @@ def check_and_autosell_holdings():
                         del tracked_positions[symbol]
                         save_state(state)
                 else:
-                    send_telegram_message(f"❌ *Auto-Sell Failed* for holding {symbol}: `{msg}`")
+                    send_telegram_message(autosell_failed_text("holding", symbol, qty, msg))
 
         # 2. Scan Positions (same-day open positions)
         net_positions = positions_data.get("net", [])
@@ -1019,7 +1029,7 @@ def check_and_autosell_holdings():
                 if success:
                     log_daily_trade("sell", symbol, qty, pnl)
                     send_telegram_message(
-                        f"🤖 *Auto-Sell Triggered (Position)!*\n\n"
+                        f"✅ *Auto-Sell SENT: {symbol}* (position)\n\n"
                         f"● *Stock*: **{symbol}**\n"
                         f"● *Quantity*: {qty}\n"
                         f"● *Profit Booked*: {format_rs(pnl)}\n"
@@ -1032,7 +1042,7 @@ def check_and_autosell_holdings():
                         del tracked_positions[symbol]
                         save_state(state)
                 else:
-                    send_telegram_message(f"❌ *Auto-Sell Failed* for position {symbol}: `{msg}`")
+                    send_telegram_message(autosell_failed_text("position", symbol, qty, msg))
     except Exception as e:
         logger.error(f"Error checking holdings/positions for auto-sell: {e}")
 

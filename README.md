@@ -89,6 +89,9 @@ nano .env            # add the MSTOCK_* lines once (see .env.example)
 bash start_server.sh # installs requirements and restarts under PM2
 ```
 
+Before `git pull`, note the running version with `git log --oneline -1`. **To roll back**, run
+`git checkout <that commit>` then `bash start_server.sh` again. `.env` and the state file are not touched.
+
 ## Run on a Linux server
 
 ```bash
@@ -122,6 +125,9 @@ not check the broker login or the auto-sell thread.
 ## Safety behaviour
 
 - Auto-sell sends **one** order per stock per day. A rejected order is retried after 10 minutes.
+- Shares already sold today (they stay in holdings until settlement) are not sold again: auto-sell sells holding quantity minus today's sold quantity.
+- If mStock's reply can't be read, the order may have gone through: the alert says **UNCLEAR**, and it is not retried that day.
+- Alert headlines: ✅ *Auto-Sell SENT* (sent, not yet filled) · ❌ *Auto-Sell NOT done* (reason + retry in 10 min) · ⚠️ *Auto-Sell UNCLEAR* (check the app, no retry).
 - "Sell order sent" does not mean filled. **Check your broker app.** An order accepted but not filled is not retried that day.
 - Auto-sell ignores intraday, F&O and BSE positions.
 - An alert Telegram refuses is sent again on the next scan.
