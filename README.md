@@ -34,7 +34,8 @@ broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or f
 | Daily report | 3:45 PM IST: today's buys and sells, total booked profit, open holdings |
 | Daily login | On trading days at 9:00 AM India time the bot logs in to mStock and tells you on Telegram. Weekends and holidays: tap Login if you want to be connected |
 | Holidays | The bot stays quiet on weekends and NSE holidays. Special day: `openday 2027-10-29 18:00 19:00`. Shut a day: `closeday 2027-05-03`. Undo: `resetday 2027-05-03`. See: `days`. The holiday list is in `market_calendar.py` and ends with 2027 |
-| Hold | `hold TCS INFY` = auto-sell never touches these, until `unhold TCS`. `holds` lists them. Your own Sell button still works |
+| ETFs | Auto-sell never sells ETFs or gold bonds, only company shares. Your Sell button still works on them |
+| Hold | `/hold laurus labs` or `hold TCS INFY` (symbol or company name; commas between names) = auto-sell never touches these, until `/unhold TCS`. `holds` lists them. Your own Sell button still works |
 | Trade diary | Every signal and order goes into `trade_diary.csv` on the server (not in GitHub) |
 | Score and report | Friday 3:45 PM IST, or send `score`, or tap 📒 Score & Report: a score message plus a one-page report file (health, holdings worst first, latest trades) |
 | Menu buttons (bottom of chat) | 📊 Check Status, 📈 Daily Summary, 🎯 Sell Rules, 🔑 Login. Read-only: they never buy or sell. Send `menu` if the buttons are hidden. |

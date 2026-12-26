@@ -269,6 +269,12 @@ c, http = logged_in(order_routes(ok_({"order_id": "1"})))
 check("bad side is refused", c.place_order("TCS", "NSE", 1, "HOLD")[0] is False)
 check("zero quantity is refused", c.place_order("TCS", "NSE", 0, "BUY")[0] is False and http.calls == [])
 
+# --- ISIN is passed on, so auto-sell can tell an ETF from a share
+c, http = logged_in({("GET", "/portfolio/holdings"): ok_([{"quantity": 2, "instrument_token": 1, "isin": "INF204KB14I2"}]),
+                     ("GET", "/portfolio/positions"): ok_({"net": []})})
+c._tickers = {1: "NIFTYBEES"}
+check("holdings carry the ISIN", c.holdings()[0]["isin"] == "INF204KB14I2")
+
 # --- 7. holdings: company name -> ticker via script master, P&L worked out here
 HOLD = [
     {"tradingsymbol": "BANK OF MAHARASHTRA", "instrument_token": 11377, "quantity": 10, "average_price": 30, "last_price": 84.7, "pnl": 0},

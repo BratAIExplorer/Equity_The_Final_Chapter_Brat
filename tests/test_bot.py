@@ -13,6 +13,9 @@ sys.stderr.reconfigure(encoding="utf-8")
 os.chdir(tempfile.mkdtemp())          # state/log/excel files go to a throwaway folder
 import numpy as np, pandas as pd
 import macd_excel_bot as b
+_real_etf_symbols = b.etf_symbols if hasattr(b, 'etf_symbols') else None
+b.etf_symbols = lambda: set()
+b.NAMES_LIST_URL = "http://127.0.0.1:9/"     # tests never go online for the company list
 
 msgs = []
 b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text)
@@ -504,6 +507,67 @@ b.daily_login_if_due(clock(29, 9, 0))
 check("a failed login is reported", ab.calls == 2 and "login failed" in msgs[-1])
 b.daily_login_if_due(clock(29, 9, 1))
 check("no retry inside 10 minutes", ab.calls == 2)
+
+# --- ETFs and gold bonds are never auto-sold
+sold_orders = []
+class EtfBroker:
+    name = "mStock"; logged_in = True
+    def holdings(self):
+        def row(s, isin): return {"tradingsymbol": s, "isin": isin, "quantity": 10, "pnl": 900.0, "last_price": 100}
+        return [row("NIFTYBEES", "INF204KB14I2"), row("SGBX", "IN0020200104"), row("REALCO", "INE000A01001"), row("NOISINETF", "")]
+    def positions(self):
+        return {"net": [{"tradingsymbol": s, "product": "CNC", "exchange": "NSE", "quantity": 5, "unrealised": 900.0,
+                         "last_price": 100} for s in ("GOLDBEES", "DAYCO")]}
+    def place_order(self, sym, ex, qty, action):
+        sold_orders.append(sym); return True, "ok"
+b.broker_client = EtfBroker(); b.etf_symbols = lambda: {"GOLDBEES", "NOISINETF"}
+s = b.load_state(); s["held"] = []; s["custom_sell"] = {"NIFTYBEES": {"type": "profit", "value": 100}}; s["autosell_sent"] = {}; b.save_state(s)
+b.check_and_autosell_holdings()
+check("only company shares are auto-sold, even if a sell rule names an ETF", sold_orders == ["REALCO", "DAYCO"])
+sold_orders.clear(); s = b.load_state(); s["autosell_sent"] = {}; b.save_state(s)
+b.etf_symbols = lambda: None
+b.check_and_autosell_holdings()
+check("no ETF list: sell only what the ISIN proves is a share", sold_orders == ["REALCO"])
+msgs.clear(); b.etf_symbols = lambda: {"NIFTYBEES"}; b.handle_sell_command("setsell NIFTYBEES 500")
+check("setsell on an ETF says it will not auto-sell", "ETF" in msgs[-1])
+
+b.etf_symbols = _real_etf_symbols
+class Reply:
+    text = "Symbol,Underlying Asset\nNIFTYBEES,Nifty 50\n"
+    def raise_for_status(self): pass
+_get = b.requests.get
+b.requests.get = lambda *a, **k: Reply(); b._etf_memo = None
+check("reads the NSE ETF list", b.etf_symbols() == {"NIFTYBEES"})
+def down(*a, **k): raise ConnectionError("down")
+b.requests.get = down; b._etf_memo = None
+check("NSE down: uses the saved copy", b.etf_symbols() == {"NIFTYBEES"})
+os.remove(b.ETF_CACHE_FILE); b._etf_memo = None
+check("NSE down and no saved copy: says it does not know", b.etf_symbols() is None)
+b.requests.get = _get
+
+# --- /hold by company name
+with open(b.CACHE_FILE, "w", encoding="utf-8") as f:
+    f.write("Company Name,Industry,Symbol,Series,ISIN Code\nLaurus Labs Ltd.,x,LAURUSLABS,EQ,i\n"
+            "Vodafone Idea Ltd.,x,IDEA,EQ,i\nTata Consultancy Services Ltd.,x,TCS,EQ,i\nInfosys Ltd.,x,INFY,EQ,i\n"
+            "Tata Steel Ltd.,x,TATASTEEL,EQ,i\nTata Power Co. Ltd.,x,TATAPOWER,EQ,i\n")
+with open(b.NAMES_CACHE_FILE, "w", encoding="utf-8") as f:     # fresh, so tests never go online
+    f.write("SYMBOL,NAME OF COMPANY, SERIES\nTINNARUBR,Tinna Rubber and Infrastructure Limited,EQ\n")
+def held_after(text):
+    s = b.load_state(); s["held"] = []; b.save_state(s); msgs.clear(); typed(text)
+    return b.load_state()["held"]
+check("a small company outside the Nifty 500", held_after("/hold tinna rubber") == ["TINNARUBR"])
+check("half a word never matches a company", held_after("/hold laur") == ["LAUR"])
+check("/hold laurus labs", held_after("/hold laurus labs") == ["LAURUSLABS"])
+check("hold without slash, by symbol, still works", held_after("hold tcs infy") == ["INFY", "TCS"])
+check("company name that differs from the symbol", held_after("/hold vodafone idea") == ["IDEA"])
+check("several, with commas", held_after("/hold laurus labs, tata steel") == ["LAURUSLABS", "TATASTEEL"])
+check("one-word start of a name", held_after("/Hold infosys") == ["INFY"])
+check("ambiguous name holds nothing and says which", held_after("/hold tata") == [] and "TATAPOWER" in msgs[-1] and "TATASTEEL" in msgs[-1])
+check("unknown two-word name adds no junk", held_after("/hold lauras lab") == [] and "not" in msgs[-1].lower())
+held_after("/hold laurus labs"); typed("/unhold Laurus Labs")
+check("/unhold by name", b.load_state()["held"] == [])
+typed("/holds")
+check("/holds works", "On hold" in msgs[-1])
 
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

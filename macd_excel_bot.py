@@ -13,6 +13,7 @@ import pandas as pd
 import numpy as np
 from openpyxl import load_workbook
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
 from dotenv import load_dotenv
 import threading
 from broker import make_broker
@@ -56,6 +57,10 @@ STATE_FILE = "macd_bot_state.json"
 HEARTBEAT_FILE = "heartbeat.txt"   # touched only after a scan that really got data
 EXCEL_FILE = "MACD_Signals.xlsx"
 CACHE_FILE = "nifty500_cache.csv"
+ETF_CACHE_FILE = "nse_etf_list.csv"
+NAMES_CACHE_FILE = "nse_equity_list.csv"     # every NSE company, so /hold works by name
+NAMES_LIST_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+ETF_LIST_URL = "https://nsearchives.nseindia.com/content/equities/eq_etfseclist.csv"
 
 # Alert only if the MACD cross happened this many trading days ago or less.
 # 0 = today only. 1 = today or yesterday.
@@ -883,11 +888,75 @@ def held_symbols():
     """Stocks the owner put on hold: auto-sell never touches them."""
     return load_state().get("held", [])
 
+def _squash(name):
+    return "".join(ch for ch in name.upper() if ch.isalnum() or ch == "&")
+
+def _words(name):
+    return "".join(_squash(w) + " " for w in name.split())     # trailing space: only whole words match
+
+def company_names():
+    """{SYMBOL: company name as whole words}: the Nifty 500 list plus every NSE company (refreshed weekly)."""
+    if not os.path.exists(NAMES_CACHE_FILE) or time.time() - os.path.getmtime(NAMES_CACHE_FILE) > 7 * 86400:
+        try:
+            r = requests.get(NAMES_LIST_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            r.raise_for_status()
+            if r.text.startswith("SYMBOL"):
+                with open(NAMES_CACHE_FILE, "w", encoding="utf-8") as f:
+                    f.write(r.text)
+        except Exception as e:
+            logger.warning(f"Could not fetch the NSE company list: {e}")
+    names = {}
+    for path, symbol, company in ((NAMES_CACHE_FILE, "SYMBOL", "NAME OF COMPANY"), (CACHE_FILE, "Symbol", "Company Name")):
+        try:
+            with open(path, encoding="utf-8", newline="") as f:
+                names.update({row[symbol].strip().upper(): _words(row[company]) for row in csv.DictReader(f)})
+        except (OSError, KeyError, AttributeError):
+            pass
+    return names
+
+def resolve_stocks(typed_names, owned):
+    """'laurus labs, tcs infy' -> (["LAURUSLABS", "TCS", "INFY"], [problems to tell the owner])."""
+    companies = company_names()
+    known = set(companies) | set(owned)
+    found, problems = [], []
+    for chunk in typed_names.upper().split(","):
+        words = [w.removesuffix("-EQ") for w in chunk.split()]
+        if not words:
+            continue
+        joined = "".join(words)
+        if joined in known:
+            found.append(joined)
+        elif all(w in known for w in words):
+            found += words
+        else:
+            matches = sorted(s for s, name in companies.items() if name.startswith(_words(" ".join(words))))
+            if len(matches) == 1:
+                found += matches
+            elif matches:
+                problems.append(f"'{chunk.strip().lower()}' could be {', '.join(matches[:8])}. Send the one you mean.")
+            elif len(words) == 1 or any(w in known for w in words):
+                found += words             # a list with a typo: saved, and flagged "not found" below
+            else:
+                problems.append(f"'{chunk.strip().lower()}' not recognised. Nothing was changed for it. "
+                                "Use the short name, or commas between stocks.")
+    return found, problems
+
 def handle_hold_command(text):
     """Handles: hold SYM [SYM ...] | unhold SYM [SYM ...] | holds"""
     parts = text.split()
     cmd = parts[0].lower()
-    names = [n.upper().removesuffix("-EQ") for n in " ".join(parts[1:]).replace(",", " ").split()]
+    names, problems = [], []
+    if len(parts) > 1 and cmd in ("hold", "unhold"):
+        try:
+            owned = {r["tradingsymbol"] for r in open_rows()}
+        except Exception as e:
+            logger.warning(f"Could not read holdings to match names: {e}")
+            owned = set()
+        names, problems = resolve_stocks(" ".join(parts[1:]), owned)
+        if problems:
+            send_telegram_message("⚠️ " + "\n⚠️ ".join(problems))
+            if not names:
+                return
     state = load_state()
     held = set(state.get("held", []))
     note = ""
@@ -942,6 +1011,44 @@ def get_sell_rule(symbol):
     """Per-stock sell rule saved from Telegram, or None for the default Rs.300 rule."""
     return load_state().get("custom_sell", {}).get(str(symbol).upper())
 
+_etf_memo = None    # (day, set of ETF symbols or None, when fetched)
+
+def etf_symbols():
+    """NSE's ETF list, fetched once a day. Saved copy if NSE is down. None = we do not know."""
+    global _etf_memo
+    today = datetime.datetime.now(IST).strftime('%Y-%m-%d')
+    if _etf_memo and _etf_memo[0] == today and (_etf_memo[1] is not None or time.time() - _etf_memo[2] < 600):
+        return _etf_memo[1]
+    def parse(text):
+        names = {line.split(",")[0].strip().upper() for line in text.splitlines()[1:]}
+        return names - {""} or None
+    found = None
+    try:
+        r = requests.get(ETF_LIST_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        r.raise_for_status()
+        if r.text.startswith("Symbol"):
+            found = parse(r.text)
+        if found:
+            with open(ETF_CACHE_FILE, "w", encoding="utf-8") as f:
+                f.write(r.text)
+    except Exception as e:
+        logger.warning(f"Could not fetch the NSE ETF list: {e}")
+    if not found:
+        try:
+            with open(ETF_CACHE_FILE, encoding="utf-8") as f:
+                found = parse(f.read())
+        except OSError:
+            pass
+    _etf_memo = (today, found, time.time())
+    return found
+
+def is_company_share(symbol, isin=""):
+    """Auto-sell touches company shares only: never ETFs or gold bonds. Not sure = do not sell."""
+    if isin:
+        return not isin.upper().startswith(("INF", "IN0"))      # INF = fund units, IN0 = government bonds
+    etfs = etf_symbols()
+    return etfs is not None and symbol not in etfs
+
 def sell_due(rule, pnl, last_price):
     """True if a holding/position should be auto-sold. rule=None means default."""
     if rule is None:
@@ -994,6 +1101,8 @@ def handle_sell_command(text):
         if kind == "profit" and value <= DEFAULT_SELL_PROFIT:
             note = f"\nNote: this is not above the default Rs.{DEFAULT_SELL_PROFIT:.0f}."
         what = f"profit reaches Rs.{value:.2f}" if kind == "profit" else f"price reaches Rs.{value:.2f}"
+        if sym in (etf_symbols() or ()):
+            note += f"\n⚠️ {sym} is an ETF, so it will NOT auto-sell. Use the Sell button or your broker app."
         if sym in held_symbols():
             note += f"\n⚠️ {sym} is on hold, so nothing will auto-sell until you send `unhold {sym}`."
         send_telegram_message(f"Custom sell saved for {sym}: auto-sell when {what}. Other stocks still sell at Rs.{DEFAULT_SELL_PROFIT:.0f} profit.{note}")
@@ -1095,7 +1204,7 @@ def check_and_autosell_holdings():
             qty = held - sold_today.get(symbol, 0)     # only what is still free to sell
             pnl = holding.get("pnl", 0.0) * qty / held if held > 0 and qty > 0 else 0.0
             
-            if qty > 0 and symbol not in processed_sells and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, holding.get("last_price", 0.0)):
+            if qty > 0 and symbol not in processed_sells and is_company_share(symbol, holding.get("isin", "")) and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, holding.get("last_price", 0.0)):
                 logger.info(f"🤖 Auto-sell trigger (Holding): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
                 processed_sells.add(symbol)
                 
@@ -1123,7 +1232,7 @@ def check_and_autosell_holdings():
             if pos.get("product", "CNC") != "CNC" or pos.get("exchange", "NSE") != "NSE":
                 continue
             
-            if qty > 0 and symbol not in processed_sells and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, pos.get("last_price", 0.0)):
+            if qty > 0 and symbol not in processed_sells and is_company_share(symbol, pos.get("isin", "")) and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, pos.get("last_price", 0.0)):
                 logger.info(f"🤖 Auto-sell trigger (Position): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
                 processed_sells.add(symbol)
                 
@@ -1745,6 +1854,11 @@ def handle_text_message(message):
         except ValueError:
             send_telegram_message("❌ Invalid quantity. Please send a valid positive number, or send `cancel` to abort.")
             return
+
+    # "/hold x" and "hold x" are the same command
+    if text.startswith("/") and text[1:].split()[:1] and text[1:].split()[0].lower() in (
+            "setsell", "clearsell", "sells", "hold", "unhold", "holds", "openday", "closeday", "resetday", "days", "login"):
+        text = text[1:]
 
     # Custom sell commands
     if text.split()[:1] and text.split()[0].lower() in ("setsell", "clearsell", "sells"):

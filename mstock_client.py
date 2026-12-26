@@ -361,7 +361,7 @@ class MstockClient:
                 logger.warning(f"Skipping holding {h.get('tradingsymbol')!r}: cannot find its NSE ticker.")
                 continue
             average, last = _num(h.get("average_price")), _num(h.get("last_price"))
-            out.append({"tradingsymbol": ticker, "quantity": qty, "last_price": last,
+            out.append({"tradingsymbol": ticker, "isin": str(h.get("isin") or ""), "quantity": qty, "last_price": last,
                         "pnl": self._profit(qty, average, last)})
         return out
 
@@ -391,6 +391,7 @@ class MstockClient:
             average, last = _num(p.get("average_price")), _num(p.get("last_price"))
             net.append({"tradingsymbol": self._plain(p.get("tradingsymbol") or ""),
                         "exchange": p.get("exchange") or "NSE",
+                        "isin": str(p.get("isin") or ""),
                         "product": p.get("product") or "CNC",   # API leaves it blank for delivery; this bot only trades CNC
                         "quantity": qty, "last_price": last,
                         "unrealised": self._profit(qty, average, last)})

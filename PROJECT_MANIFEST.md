@@ -147,6 +147,8 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 ## 8. Server, watchman and safety rules (updated 2026-12-16)
 
 *   **Where it runs**: the server only, under PM2 as `brat-equity-bot` (`bash start_server.sh`). The laptop auto-start is disabled. Never run two copies.
+*   **Hold by name (2026-12-26)**: `/hold`, `/unhold`, `/holds` (slash optional) accept symbols or company names (NSE's full company list, refreshed weekly, plus the Nifty 500 list); an ambiguous name changes nothing and lists the choices.
+*   **No ETF auto-sell (2026-12-26)**: auto-sell only sells company shares. Holdings: ISIN starting INF or IN0 is skipped. No ISIN (positions): checked against NSE's ETF list (`nse_etf_list.csv`, daily); list unknown = not sold.
 *   **Daily login (2026-12-26)**: `daily_login_if_due` logs in on each trading day (market calendar, including openday) from 9:00 IST; on holidays the owner taps Login (automatic TOTP only), once a day, retry every 10 minutes if it fails, one failure warning a day.
 *   **Market calendar (2026-12-26)**: `market_calendar.py` holds NSE holidays for 2026 and 2027 (from nseindia.com) and decides open/closed for scans, auto-sell, daily summary and watchman. Telegram: `openday`, `closeday`, `resetday`, `days`; saved in `market_days.json` (not in git). Add 2028 when published (bot warns). Known limit: the watchman cron runs Monday to Friday only, so a weekend special session is not watched.
 *   **Watchman**: `watchdog.py` from cron every 10 minutes. It reads `heartbeat.txt`, written only after a scan that got data for at least 80% of stocks. Warns on Telegram after 20 quiet minutes (from 25 minutes after the open to the close, trading days only); sends "health OK" once a day. It cannot warn if the whole server is off.
