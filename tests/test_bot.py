@@ -379,5 +379,54 @@ check("second order-book rejection says it is giving up", "giving up for today" 
 b.sell_retry_after.clear(); b.check_and_autosell_holdings()
 check("no third try after two order-book rejections", len(c.sent) == 2)
 
+# --- 12. trade diary, score and report
+import trade_diary
+def diary(): 
+    return [(r["event"], r["symbol"], r["price"], r["pnl"], r["result"]) for r in trade_diary.rows()]
+def reset_diary():
+    fresh(); b.sell_rejects.clear()
+    if os.path.exists(trade_diary.DIARY_FILE): os.remove(trade_diary.DIARY_FILE)
+
+reset_diary(); booked("Complete", 10, 601.5); press("buy:DIA:10")
+check("a filled buy is written in the diary", diary() == [("BUY", "DIA", "601.5", "", "done")])
+press("sell:DIA:10")
+check("a tracked sell records its profit", diary()[-1] == ("SELL", "DIA", "", "0.0", "done"))
+reset_diary(); booked("Complete", 10, 50.0); press("sell:NEW:10")
+check("profit is left blank when the buy price is unknown", diary() == [("SELL", "NEW", "", "", "done")])
+reset_diary(); booked("Rejected", why="FUND LIMIT"); press("buy:NOP:10")
+check("a refused order is written with its reason",
+      diary() == [("BUY", "NOP", "", "", "refused")] and "FUND LIMIT" in trade_diary.rows()[0]["reason"])
+reset_diary(); c = client(); c.place_order = lambda *a: (False, "UNCERTAIN: timeout"); press("buy:UNK:1")
+check("an unclear order is written as unclear", diary() == [("BUY", "UNK", "", "", "unclear")])
+
+posts.clear()
+docs = []
+b.requests.post = lambda url, json=None, **kw: docs.append((url.rsplit("/", 1)[-1], kw)) or _R()
+c = client([row]); typed("score"); b.report_thread.join(5)
+check("score command sends the score", "Weekly Score" in msgs[-1])
+sent_doc = [kw for n, kw in docs if n == "sendDocument"]
+page = sent_doc[0]["files"]["document"][1].decode("utf-8") if sent_doc else ""
+check("score command also sends the report file", "Bot report" in page and "DUP" in page and "Broker" not in msgs[-1])
+check("score and report place no orders", c.orders == [])
+c = client([{"tradingsymbol": "GONE", "quantity": 5, "pnl": 400.0, "last_price": 10},
+            {"tradingsymbol": "KEPT", "quantity": 4, "pnl": -20.0, "last_price": 10}],
+           net=[{"tradingsymbol": "GONE", "quantity": -5, "product": "CNC", "exchange": "NSE"},
+                {"tradingsymbol": "TODAY", "quantity": 2, "unrealised": 7.0, "last_price": 10}])
+docs.clear(); typed("score"); b.report_thread.join(5)
+page = [kw for n, kw in docs if n == "sendDocument"][0]["files"]["document"][1].decode("utf-8")
+check("report leaves out shares already sold today", "GONE" not in page)
+check("report includes shares bought today", "TODAY" in page and "Rs.-13.00" in page)
+held = []
+c.holdings = lambda: held.append(b.STATE_LOCK._is_owned()) or []
+typed("score"); b.report_thread.join(5)
+check("report is built without holding the trading lock", held == [False])
+docs.clear(); typed(b.MENU_REPORT); b.report_thread.join(5)
+check("Report button works too", len([1 for n, _ in docs if n == "sendDocument"]) == 1)
+friday = datetime.datetime(2027, 1, 1, 16, 0); b.save_state({}); msgs.clear()
+b.send_weekly_score_if_due(friday - datetime.timedelta(days=1))
+check("no weekly score on Thursday", msgs == [])
+b.send_weekly_score_if_due(friday); b.send_weekly_score_if_due(friday + datetime.timedelta(minutes=5))
+check("weekly score goes once on Friday after 3:45", sum("Weekly Score" in m for m in msgs) == 1)
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

@@ -21,6 +21,7 @@ __pycache__/
 
 watchdog_state.json
 heartbeat.txt
+trade_diary.csv
 *.tmp
 
 # The template is safe to publish (blank values only)

@@ -32,6 +32,8 @@ broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or f
 | Auto-sell | **Every** holding/position in the broker account at Rs.300 profit or more |
 | Your own sell rule | `setsell TCS 800` (profit), `setsell TCS @4200` (price), `clearsell TCS`, `sells` |
 | Daily report | 3:45 PM IST: today's buys and sells, total booked profit, open holdings |
+| Trade diary | Every signal and order goes into `trade_diary.csv` on the server (not in GitHub) |
+| Score and report | Friday 3:45 PM IST, or send `score`, or tap 📒 Score & Report: a score message plus a one-page report file (health, holdings worst first, latest trades) |
 | Menu buttons (bottom of chat) | 📊 Check Status, 📈 Daily Summary, 🎯 Sell Rules, 🔑 Login. Read-only: they never buy or sell. Send `menu` if the buttons are hidden. |
 
 Without broker details it only sends alerts: buttons and typed commands do nothing.
@@ -156,6 +158,7 @@ not check the broker login or the auto-sell thread.
 python tests/test_bot.py
 python tests/test_mstock.py     # mStock client, TOTP code maker (official RFC 6238 values), auto-login, check script
 python tests/test_watchdog.py
+python tests/test_diary.py
 ```
 
 These use a pretend broker and a pretend mStock API. **Real mStock orders have not been tested: start small.**

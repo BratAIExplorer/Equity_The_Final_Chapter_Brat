@@ -11,7 +11,7 @@ DIR="$(pwd)"
 umask 077
 chmod 700 .
 chmod 600 .env
-for f in macd_bot_state.json macd_bot.log MACD_Signals.xlsx; do [ -f "$f" ] && chmod 600 "$f"; done
+for f in macd_bot_state.json macd_bot.log MACD_Signals.xlsx trade_diary.csv; do [ -f "$f" ] && chmod 600 "$f"; done
 
 pm2 describe brat-equity-bot >/dev/null 2>&1 \
   && pm2 restart brat-equity-bot \

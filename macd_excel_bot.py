@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 import threading
 from broker import make_broker
+import trade_diary
 
 # Global Broker variables
 broker_client = None
@@ -744,7 +745,15 @@ def check_tracked_positions(state, live_prices):
         save_state(state)
 
 # Log daily trades in state file
-def log_daily_trade(action, symbol, qty, price_or_pnl, confirmed=True):
+def diary(event, symbol, qty, **fields):
+    trade_diary.record(event, symbol, qty, when=datetime.datetime.now(IST), **fields)
+
+def log_daily_trade(action, symbol, qty, price_or_pnl, confirmed=True, pnl_known=True):
+    buying = action.lower() == "buy"
+    diary(action.upper(), symbol, qty,
+          price=price_or_pnl / qty if buying and qty else None,
+          pnl=None if buying or not pnl_known else price_or_pnl,
+          result="done" if confirmed else "not_confirmed")
     try:
         state = load_state()
         today_str = datetime.datetime.now(IST).strftime('%Y-%m-%d')
@@ -836,39 +845,10 @@ def send_daily_summary(state, record=True):
     
     if broker_client and broker_client.logged_in:
         try:
-            positions_data = broker_client.positions()
-            sold_left = sold_today_qty(positions_data)   # sold today: take off the holdings rows below
-
-            # Holdings
-            holdings = broker_client.holdings()
-            for h in holdings:
-                symbol = h["tradingsymbol"]
-                held = h["quantity"]
-                gone = min(held, sold_left.get(symbol, 0))
-                sold_left[symbol] = sold_left.get(symbol, 0) - gone   # a stock can come in more than one row
-                qty = held - gone
-                pnl = h.get("pnl", 0.0) * qty / held if held > 0 else 0.0
-                last_price = h.get("last_price", 0.0)
-                value = qty * last_price
-                
-                if qty > 0:
-                    total_holdings_value += value
-                    total_unrealized_pnl += pnl
-                    portfolio_details += f"• **{symbol}** (Holding): {qty} Qty | P&L: {format_rs(pnl)}\n"
-                    
-            # Positions
-            net_positions = positions_data.get("net", [])
-            for pos in net_positions:
-                symbol = pos["tradingsymbol"]
-                qty = pos["quantity"]
-                pnl = pos.get("unrealised", 0.0)
-                last_price = pos.get("last_price", 0.0)
-                value = qty * last_price
-                
-                if qty > 0:
-                    total_holdings_value += value
-                    total_unrealized_pnl += pnl
-                    portfolio_details += f"• **{symbol}** (Position): {qty} Qty | P&L: {format_rs(pnl)}\n"
+            for row in open_rows():
+                total_holdings_value += row["quantity"] * row["last_price"]
+                total_unrealized_pnl += row["pnl"]
+                portfolio_details += f"• **{row['tradingsymbol']}** ({row['kind']}): {row['quantity']} Qty | P&L: {format_rs(row['pnl'])}\n"
         except Exception as ex:
             logger.error(f"Error fetching portfolio snapshot for daily summary: {ex}")
             portfolio_details = "⚠️ *Failed to fetch live portfolio snapshot.*"
@@ -990,6 +970,25 @@ def sold_today_qty(positions_data):
         if pos.get("product", "CNC") == "CNC" and pos.get("exchange", "NSE") == "NSE" and pos["quantity"] < 0:
             sold[pos["tradingsymbol"]] = sold.get(pos["tradingsymbol"], 0) - pos["quantity"]
     return sold
+
+def open_rows():
+    """What is really still held: holdings less shares sold today, plus today's open positions. Reads only."""
+    positions_data = broker_client.positions()
+    sold_left = sold_today_qty(positions_data)     # sold today: take off the holdings rows below
+    out = []
+    for h in broker_client.holdings():
+        symbol, held = h["tradingsymbol"], h["quantity"]
+        gone = min(held, sold_left.get(symbol, 0))
+        sold_left[symbol] = sold_left.get(symbol, 0) - gone   # a stock can come in more than one row
+        qty = held - gone
+        if qty > 0:
+            out.append({"tradingsymbol": symbol, "quantity": qty, "kind": "Holding",
+                        "pnl": h.get("pnl", 0.0) * qty / held, "last_price": h.get("last_price", 0.0)})
+    for pos in positions_data.get("net", []):
+        if pos["quantity"] > 0:
+            out.append({"tradingsymbol": pos["tradingsymbol"], "quantity": pos["quantity"], "kind": "Position",
+                        "pnl": pos.get("unrealised", 0.0), "last_price": pos.get("last_price", 0.0)})
+    return out
 
 def autosell_failed_text(kind, symbol, qty, msg):
     """Telegram text for an auto-sell that did not clearly go through: headline, what happened, what next."""
@@ -1272,6 +1271,8 @@ def run_scan_cycle(state):
         }
         if not send_telegram_message(msg, reply_markup=reply_markup):
             unsent.append((tf, item["Symbol"]))
+        else:
+            diary("SIGNAL", item["Symbol"], item["Quantity"], price=item["CMP"])
         time.sleep(1.0) # small sleep to avoid telegram rate limits
 
     with STATE_LOCK:
@@ -1432,7 +1433,10 @@ def execute_broker_order(action, symbol, qty):
     success, message = broker_client.place_order(symbol, exchange, qty, action.upper())
     fill = check_order(message, qty) if success else None
     logger.info(f"Order result for {action.upper()} {symbol}: success={success} {message} {fill}")
+    if not success:
+        diary(action.upper(), symbol, qty, result="unclear" if message.startswith("UNCERTAIN:") else "refused", reason=message)
     if fill and fill["state"] == "rejected":
+        diary(action.upper(), symbol, qty, result="refused", reason=fill["reason"])
         return False, f"Rejected by {broker_client.name}: {fill['reason']}", fill
     if success and action.lower() == "sell" and not (fill and fill["state"] == "pending"):
         clear_sell_rule(symbol)
@@ -1603,6 +1607,7 @@ def handle_callback_query(callback_query):
             elif action == "sell":
                 tracked_positions = state.setdefault("tracked_positions", {})
                 pnl = 0.0
+                pnl_known = False
                 if symbol in tracked_positions:
                     pos = tracked_positions[symbol]
                     _, ltp = fetch_live_ltp(symbol)
@@ -1610,9 +1615,10 @@ def handle_callback_query(callback_query):
                     sold_at = (fill and fill["price"]) or ltp
                     if buy_price > 0 and sold_at:
                         pnl = (sold_at - buy_price) * qty
+                        pnl_known = True
                     drop_sold(tracked_positions, symbol, int(parts[2]), fill)
                     save_state(state)
-                log_daily_trade("sell", symbol, qty, pnl, confirmed=not pending)
+                log_daily_trade("sell", symbol, qty, pnl, confirmed=not pending, pnl_known=pnl_known)
         else:
             send_telegram_message(f"❌ *Order Failed* for {symbol}: `{err_message}`")
 
@@ -1710,16 +1716,18 @@ MENU_STATUS = "📊 Check Status"
 MENU_SUMMARY = "📈 Daily Summary"
 MENU_RULES = "🎯 Sell Rules"
 MENU_LOGIN = "🔑 Login"
+MENU_REPORT = "📒 Score & Report"
 MENU_KEYBOARD = {
     "keyboard": [[{"text": MENU_STATUS}, {"text": MENU_SUMMARY}],
-                 [{"text": MENU_RULES}, {"text": MENU_LOGIN}]],
+                 [{"text": MENU_RULES}, {"text": MENU_LOGIN}],
+                 [{"text": MENU_REPORT}]],
     "resize_keyboard": True,
     "is_persistent": True,
 }
 
-def send_status():
+def status_lines():
     """Plain health check: login, market, last scan, sell rules. Reads only."""
-    lines = ["📊 *Bot Status*", ""]
+    lines = []
     if broker_client:
         lines.append(f"🔌 {broker_client.name}: " + ("✅ logged in" if broker_client.logged_in else "❌ NOT logged in (tap 🔑 Login)"))
     else:
@@ -1737,7 +1745,46 @@ def send_status():
     lines.append(f"🎯 Auto-sell: Rs.{DEFAULT_SELL_PROFIT:.0f} profit default, {len(state.get('custom_sell', {}))} custom rule(s)")
     lines.append(f"💸 Auto-sells sent today: {len(sold_today)}" + (f" ({', '.join(sold_today)})" if sold_today else ""))
     lines.append(f"📌 Tracked buys: {len(state.get('tracked_positions', {}))}")
-    send_telegram_message("\n".join(lines), reply_markup=MENU_KEYBOARD)
+    return lines
+
+def send_status():
+    send_telegram_message("\n".join(["📊 *Bot Status*", ""] + status_lines()), reply_markup=MENU_KEYBOARD)
+
+def send_score_and_report(now=None):
+    """Score as a message, then the full report as a file. Reads only. True if the message went out."""
+    now = now or datetime.datetime.now(IST)
+    lines = trade_diary.rows()
+    if not send_telegram_message(trade_diary.score_text(lines, now)):
+        return False
+    holdings = None
+    if broker_client and broker_client.logged_in:
+        try:
+            holdings = open_rows()
+        except Exception as e:
+            logger.error(f"Report: could not read holdings: {e}")
+    try:
+        page = trade_diary.report_html(lines, now, status_lines(), holdings).encode("utf-8")
+        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
+                          data={"chat_id": TELEGRAM_ADMIN_ID},
+                          files={"document": (f"bot-report-{now:%Y-%m-%d}.html", page, "text/html")}, timeout=30)
+        if r.status_code != 200:
+            logger.error(f"Report file was not accepted by Telegram: HTTP {r.status_code}")
+    except Exception as e:
+        logger.error(f"Could not send the report file: {e}")
+    return True
+
+def send_weekly_score_if_due(now):
+    """Once a week, from Friday 3:45 PM India time (or the weekend, if the bot was down then)."""
+    if now.weekday() < 4 or now.time() < datetime.time(15, 45):
+        return
+    week = "%d-%02d" % now.isocalendar()[:2]
+    if load_state().get("last_score_week") == week:
+        return
+    if send_score_and_report(now):
+        with STATE_LOCK:
+            state = load_state()
+            state["last_score_week"] = week
+            save_state(state)
 
 def handle_menu_button(text):
     """Returns True if text was a menu button (or /start, menu). Read-only actions only."""
@@ -1747,6 +1794,11 @@ def handle_menu_button(text):
         send_status()
     elif text == MENU_SUMMARY:
         send_daily_summary(load_state(), record=False)
+    elif text == MENU_REPORT or text.lower() in ("score", "report"):
+        # own thread: menu taps run under the trading lock, and a slow upload must not delay auto-sell
+        global report_thread
+        report_thread = threading.Thread(target=send_score_and_report, daemon=True)
+        report_thread.start()
     elif text == MENU_RULES:
         handle_sell_command("sells")
     elif text == MENU_LOGIN:
@@ -1883,6 +1935,8 @@ def main():
                 if state.get("last_summary_date") != today_str:
                     logger.info("Triggering Daily Summary report...")
                     send_daily_summary(state)
+
+            send_weekly_score_if_due(now)
             
             if is_market_hours():
                 logger.info("Market is open. Running scan cycle...")
