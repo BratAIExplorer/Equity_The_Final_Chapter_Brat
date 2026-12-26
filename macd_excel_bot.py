@@ -744,12 +744,15 @@ def check_tracked_positions(state, live_prices):
         save_state(state)
 
 # Log daily trades in state file
-def log_daily_trade(action, symbol, qty, price_or_pnl):
+def log_daily_trade(action, symbol, qty, price_or_pnl, confirmed=True):
     try:
         state = load_state()
         today_str = datetime.datetime.now(IST).strftime('%Y-%m-%d')
         daily_trades = state.setdefault("daily_trades", {})
         today_trades = daily_trades.setdefault(today_str, {"buys": [], "sells": []})
+        if confirmed:       # a confirmed trade replaces an earlier "not confirmed" line for the same stock
+            side = action.lower() + "s"
+            today_trades[side] = [t for t in today_trades[side] if not (t["symbol"] == symbol and t.get("unconfirmed"))]
         
         if action.lower() == "buy":
             # Check if trade already logged today to prevent duplicate logs on re-clicks
@@ -758,7 +761,8 @@ def log_daily_trade(action, symbol, qty, price_or_pnl):
                     "symbol": symbol,
                     "qty": qty,
                     "invested": round(price_or_pnl, 2),
-                    "time": datetime.datetime.now(IST).strftime('%H:%M:%S')
+                    "time": datetime.datetime.now(IST).strftime('%H:%M:%S'),
+                    **({} if confirmed else {"unconfirmed": True})
                 })
         elif action.lower() == "sell":
             if not any(s["symbol"] == symbol and s["qty"] == qty for s in today_trades["sells"]):
@@ -766,11 +770,13 @@ def log_daily_trade(action, symbol, qty, price_or_pnl):
                     "symbol": symbol,
                     "qty": qty,
                     "pnl": round(price_or_pnl, 2),
-                    "time": datetime.datetime.now(IST).strftime('%H:%M:%S')
+                    "time": datetime.datetime.now(IST).strftime('%H:%M:%S'),
+                    **({} if confirmed else {"unconfirmed": True})
                 })
-                # Update cumulative P&L
-                cum_pnl = state.setdefault("cumulative_pnl", 0.0)
-                state["cumulative_pnl"] = round(cum_pnl + price_or_pnl, 2)
+                # Update cumulative P&L (only for a sale the broker confirmed)
+                if confirmed:
+                    cum_pnl = state.setdefault("cumulative_pnl", 0.0)
+                    state["cumulative_pnl"] = round(cum_pnl + price_or_pnl, 2)
         save_state(state)
         logger.info(f"Logged daily trade: {action.upper()} {symbol} (Qty: {qty})")
     except Exception as e:
@@ -791,15 +797,19 @@ def send_daily_summary(state, record=True):
     sells = daily_trades.get("sells", [])
     
     # Calculate Total Profit Booked
-    total_pnl = sum(s["pnl"] for s in sells)
+    booked = [s for s in sells if not s.get("unconfirmed")]
+    total_pnl = sum(s["pnl"] for s in booked)
     cum_pnl = state.get("cumulative_pnl", 0.0)
     
     msg = f"📊 *MACD Bot Daily Summary - {now.strftime('%b %d, %Y')}*\n\n"
     
     # 1. Booked Profits Section
-    if sells:
+    unsure = [f"• **{t['symbol']}**: {side} {t['qty']} Qty, not confirmed. Check your broker app.\n"
+              for side, trades in (("BUY", buys), ("SELL", sells)) for t in trades if t.get("unconfirmed")]
+    buys = [b for b in buys if not b.get("unconfirmed")]
+    if booked:
         msg += "💰 *Profit Booked Today:*\n"
-        for s in sells:
+        for s in booked:
             msg += f"• **{s['symbol']}**: {s['qty']} Qty | Profit: {format_rs(s['pnl'])}\n"
         msg += f"↳ **Total Realized P&L: {format_rs(total_pnl)}**\n"
         msg += f"🏆 **Cumulative Realized P&L: {format_rs(cum_pnl)}**\n\n"
@@ -816,6 +826,9 @@ def send_daily_summary(state, record=True):
     else:
         msg += "🛒 *New Positions Entered Today:* None\n\n"
         
+    if unsure:
+        msg += "⚠️ *Sent but not confirmed:*\n" + "".join(unsure) + "\n"
+
     # 3. Portfolio Health Snapshot (Holdings & Positions)
     portfolio_details = ""
     total_holdings_value = 0.0
@@ -977,6 +990,35 @@ def autosell_failed_text(kind, symbol, qty, msg):
             f"● *Reason*: `{msg}`\n"
             f"● *Next*: nothing was sold. The bot tries again in {SELL_RETRY_MINUTES} minutes.")
 
+def drop_sold(tracked_positions, symbol, qty, fill):
+    """Stop tracking a sold stock; after a part fill keep watching what was not sold."""
+    if fill and fill["state"] == "filled" and fill["qty"] < qty:
+        pos = tracked_positions[symbol]
+        pos["qty"] = max(pos.get("qty", qty) - fill["qty"], 0)
+        if pos["qty"]:
+            return
+    del tracked_positions[symbol]
+
+def record_autosell(kind, symbol, qty, pnl, fill):
+    """Log an accepted auto-sell and return the Telegram text. Only a filled order counts as profit booked."""
+    pending = bool(fill) and fill["state"] == "pending"
+    part = ""
+    if fill and not pending and fill["qty"] < qty:     # part filled, rest cancelled
+        part = f" Only {fill['qty']} of {qty} sold; the other {qty - fill['qty']} were NOT."
+        pnl, qty = pnl * fill["qty"] / qty, fill["qty"]
+    log_daily_trade("sell", symbol, qty, pnl, confirmed=not pending)
+    if pending:
+        head = f"⚠️ *Auto-Sell SENT, NOT CONFIRMED: {symbol}* ({kind})"
+        profit, status = "Expected profit", f"Order {fill['order_id']} not filled yet. Check your {broker_client.name} app."
+    elif fill:
+        head = f"✅ *Auto-Sell DONE: {symbol}* ({kind})"
+        profit, status = "Profit Booked", f"SOLD (order {fill['order_id']}).{part}"
+    else:
+        head = f"✅ *Auto-Sell SENT: {symbol}* ({kind})"
+        profit, status = "Profit Booked", f"Sell order sent to {broker_client.name}. Please check it filled."
+    return (f"{head}\n\n● *Stock*: **{symbol}**\n● *Quantity*: {qty}\n"
+            f"● *{profit}*: {format_rs(pnl)}\n● *Status*: {status}")
+
 @_locked
 def check_and_autosell_holdings():
     global broker_client
@@ -1005,22 +1047,17 @@ def check_and_autosell_holdings():
                 logger.info(f"🤖 Auto-sell trigger (Holding): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
                 processed_sells.add(symbol)
                 
-                success, msg = execute_broker_order("sell", symbol, qty)
+                success, msg, fill = execute_broker_order("sell", symbol, qty)
                 note_autosell(symbol, success or msg.startswith("UNCERTAIN:"))  # unsure = may be live: do not retry today
+                if msg.startswith("UNCERTAIN:") or (fill and fill["state"] == "pending"):
+                    tap_block_until[("sell", symbol)] = time.time() + TAP_BLOCK_UNSURE_SECONDS
                 if success:
-                    log_daily_trade("sell", symbol, qty, pnl)
-                    send_telegram_message(
-                        f"✅ *Auto-Sell SENT: {symbol}* (holding)\n\n"
-                        f"● *Stock*: **{symbol}**\n"
-                        f"● *Quantity*: {qty}\n"
-                        f"● *Profit Booked*: {format_rs(pnl)}\n"
-                        f"● *Status*: Sell order sent to {broker_client.name}. Please check it filled."
-                    )
+                    send_telegram_message(record_autosell("holding", symbol, qty, pnl, fill))
                     # Clean up tracked positions state if tracked locally
                     state = load_state()
                     tracked_positions = state.setdefault("tracked_positions", {})
                     if symbol in tracked_positions:
-                        del tracked_positions[symbol]
+                        drop_sold(tracked_positions, symbol, qty, fill)
                         save_state(state)
                 else:
                     send_telegram_message(autosell_failed_text("holding", symbol, qty, msg))
@@ -1038,22 +1075,17 @@ def check_and_autosell_holdings():
                 logger.info(f"🤖 Auto-sell trigger (Position): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
                 processed_sells.add(symbol)
                 
-                success, msg = execute_broker_order("sell", symbol, qty)
+                success, msg, fill = execute_broker_order("sell", symbol, qty)
                 note_autosell(symbol, success or msg.startswith("UNCERTAIN:"))  # unsure = may be live: do not retry today
+                if msg.startswith("UNCERTAIN:") or (fill and fill["state"] == "pending"):
+                    tap_block_until[("sell", symbol)] = time.time() + TAP_BLOCK_UNSURE_SECONDS
                 if success:
-                    log_daily_trade("sell", symbol, qty, pnl)
-                    send_telegram_message(
-                        f"✅ *Auto-Sell SENT: {symbol}* (position)\n\n"
-                        f"● *Stock*: **{symbol}**\n"
-                        f"● *Quantity*: {qty}\n"
-                        f"● *Profit Booked*: {format_rs(pnl)}\n"
-                        f"● *Status*: Sell order sent to {broker_client.name}. Please check it filled."
-                    )
+                    send_telegram_message(record_autosell("position", symbol, qty, pnl, fill))
                     # Clean up tracked positions state if tracked locally
                     state = load_state()
                     tracked_positions = state.setdefault("tracked_positions", {})
                     if symbol in tracked_positions:
-                        del tracked_positions[symbol]
+                        drop_sold(tracked_positions, symbol, qty, fill)
                         save_state(state)
                 else:
                     send_telegram_message(autosell_failed_text("position", symbol, qty, msg))
@@ -1341,17 +1373,55 @@ def trigger_broker_login(force=False):
         send_telegram_message(f"❌ Failed to start the {broker_client.name} login. Send `login` to try again.")
         return False
 
+# "Accepted" is not "done": ask the order book what happened to the order
+ORDER_CHECK_TRIES = 4
+ORDER_CHECK_WAIT = 2                  # seconds between tries
+TAP_BLOCK_SECONDS = 60                # a repeat Buy/Sell tap inside this time is ignored
+TAP_BLOCK_UNSURE_SECONDS = 600        # longer when the first order's fate is unknown
+tap_block_until: dict = {}            # (action, symbol) -> time.time() until which a repeat tap is ignored
+
+def check_order(message, qty):
+    """What happened to an accepted order: {"state": "filled" | "rejected" | "pending", "qty", "price", "reason",
+    "order_id"}. None if this broker has no order book (then "accepted" is all we know)."""
+    read_book = getattr(broker_client, "orders", None)
+    if not callable(read_book):
+        return None
+    order_id = message.rsplit(" ", 1)[-1]
+    result = {"state": "pending", "qty": qty, "price": 0.0, "reason": "", "order_id": order_id}
+    for attempt in range(ORDER_CHECK_TRIES):
+        if attempt:
+            time.sleep(ORDER_CHECK_WAIT)
+        try:
+            row = next((o for o in read_book() if o["order_id"] == order_id), None)
+        except Exception as e:
+            logger.warning(f"Could not read the order book for order {order_id}: {e}")
+            continue
+        if not row:
+            continue
+        status, filled = row["status"].lower(), row["filled"]
+        ended = "reject" in status or "cancel" in status
+        if filled >= qty or (ended and filled > 0) or status in ("complete", "traded"):
+            return {**result, "state": "filled", "qty": filled or qty, "price": row["average_price"]}
+        if ended:
+            return {**result, "state": "rejected", "reason": row["message"] or row["status"]}
+    return result
+
 # Execute market order using the configured broker client
 def execute_broker_order(action, symbol, qty):
+    """Returns (success, message, fill). fill is check_order()'s result, or None."""
     global broker_client
     if not broker_client or not broker_client.logged_in:
-        return False, "Broker client is not logged in."
+        return False, "Broker client is not logged in.", None
     
     exchange = "NSE"
     success, message = broker_client.place_order(symbol, exchange, qty, action.upper())
-    if success and action.lower() == "sell":
+    fill = check_order(message, qty) if success else None
+    logger.info(f"Order result for {action.upper()} {symbol}: success={success} {message} {fill}")
+    if fill and fill["state"] == "rejected":
+        return False, f"Rejected by {broker_client.name}: {fill['reason']}", fill
+    if success and action.lower() == "sell" and not (fill and fill["state"] == "pending"):
         clear_sell_rule(symbol)
-    return success, message
+    return success, message, fill
 
 # Process callback query (button click)
 @_locked
@@ -1443,6 +1513,14 @@ def handle_callback_query(callback_query):
         t2 = float(parts[4]) if len(parts) > 4 else 0.0
         sl = float(parts[5]) if len(parts) > 5 else 0.0
         
+        wait = tap_block_until.get((action, symbol), 0) - time.time()
+        if wait > 0:
+            requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
+                          json={"callback_query_id": query_id, "text": "Ignored: already sent."})
+            send_telegram_message(f"✋ Ignored a repeat {action.upper()} tap for {symbol}: an order was just sent. "
+                                  f"Check your broker app. Tap again after {int(wait) + 1} seconds if you really want another.")
+            return
+
         # Acknowledge callback query
         requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
@@ -1451,11 +1529,30 @@ def handle_callback_query(callback_query):
         
         send_telegram_message(f"⏳ Placing market {action.upper()} order for {qty} shares of {symbol}...")
         
-        success, err_message = execute_broker_order(action, symbol, qty)
+        success, err_message, fill = execute_broker_order(action, symbol, qty)
+        pending = bool(fill) and fill["state"] == "pending"
+        unsure = pending or err_message.startswith("UNCERTAIN:")
+        if success or unsure:
+            tap_block_until[(action, symbol)] = time.time() + (TAP_BLOCK_UNSURE_SECONDS if unsure else TAP_BLOCK_SECONDS)
+        if unsure and action == "sell":
+            note_autosell(symbol, True)     # that sell may still happen: auto-sell must not send a second one today
         
         if success:
+            note = f"[Executed: {action.upper()} {qty} Qty]"
+            if pending:
+                note = f"[Sent, not confirmed: {action.upper()} {qty} Qty]"
+                send_telegram_message(f"⚠️ {action.upper()} {qty} {symbol} was sent but is NOT CONFIRMED yet "
+                                      f"(order {fill['order_id']}). Check your {broker_client.name} app.")
+            elif fill:
+                qty = fill["qty"]           # may be less than asked for
+                done = "BOUGHT" if action == "buy" else "SOLD"
+                at = f" at {format_rs(fill['price'])}" if fill["price"] else ""
+                note = f"[{done} {qty} Qty{at}]"
+                asked = int(parts[2])
+                part = f" Only {qty} of {asked}; the other {asked - qty} were NOT {done.lower()}." if qty < asked else ""
+                send_telegram_message(f"✅ {done} {qty} {symbol}{at} (order {fill['order_id']}).{part}")
             original_text = callback_query["message"].get("text", "")
-            new_text = original_text + f"\n\n[Executed: {action.upper()} {qty} Qty]"
+            new_text = original_text + "\n\n" + note
             requests.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText",
                 json={
@@ -1470,7 +1567,7 @@ def handle_callback_query(callback_query):
             if action == "buy":
                 # Fetch current live price to log purchase price
                 _, ltp = fetch_live_ltp(symbol)
-                buy_price = ltp if ltp else 0.0
+                buy_price = (fill and fill["price"]) or ltp or 0.0
                 invested = (buy_price * qty) if buy_price else 0.0
                 
                 state.get("autosell_sent", {}).pop(symbol, None)
@@ -1487,7 +1584,7 @@ def handle_callback_query(callback_query):
                     "sl_hit": False
                 }
                 save_state(state)
-                log_daily_trade("buy", symbol, qty, invested)
+                log_daily_trade("buy", symbol, qty, invested, confirmed=not pending)
             elif action == "sell":
                 tracked_positions = state.setdefault("tracked_positions", {})
                 pnl = 0.0
@@ -1495,11 +1592,12 @@ def handle_callback_query(callback_query):
                     pos = tracked_positions[symbol]
                     _, ltp = fetch_live_ltp(symbol)
                     buy_price = pos.get("buy_price", 0.0)
-                    if buy_price > 0 and ltp:
-                        pnl = (ltp - buy_price) * qty
-                    del tracked_positions[symbol]
+                    sold_at = (fill and fill["price"]) or ltp
+                    if buy_price > 0 and sold_at:
+                        pnl = (sold_at - buy_price) * qty
+                    drop_sold(tracked_positions, symbol, int(parts[2]), fill)
                     save_state(state)
-                log_daily_trade("sell", symbol, qty, pnl)
+                log_daily_trade("sell", symbol, qty, pnl, confirmed=not pending)
         else:
             send_telegram_message(f"❌ *Order Failed* for {symbol}: `{err_message}`")
 

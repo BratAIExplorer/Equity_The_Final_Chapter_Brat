@@ -130,14 +130,16 @@ not check the broker login or the auto-sell thread.
 - The Daily Summary does not list shares already sold today either.
 - If mStock's reply can't be read, the order may have gone through: the alert says **UNCLEAR**, and it is not retried that day.
 - Alert headlines: ✅ *Auto-Sell SENT* (sent, not yet filled) · ❌ *Auto-Sell NOT done* (reason + retry in 10 min) · ⚠️ *Auto-Sell UNCLEAR* (check the app, no retry).
-- "Sell order sent" does not mean filled. **Check your broker app.** An order accepted but not filled is not retried that day.
+- After every order the bot reads mStock's order book (4 tries, 2 seconds apart) and says **BOUGHT / SOLD / DONE**, the rejection reason, or **NOT CONFIRMED**. NOT CONFIRMED: check your broker app; the trade is marked in the daily report and adds no profit.
+- A repeat Buy or Sell tap for the same stock is ignored for 60 seconds, or 10 minutes if the first order's result is unknown. This memory is lost if the bot restarts.
+- With Zerodha there is no order check: "Sell order sent" does not mean filled.
 - Auto-sell ignores intraday, F&O and BSE positions.
 - An alert Telegram refuses is sent again on the next scan.
 
 ## Known gaps (fix or accept before using real money)
 
 - Shares bought yesterday and not yet delivered (T1) may not be auto-sold.
-- Order status is not checked after sending.
+- A NOT CONFIRMED order is not checked again later.
 - Old Buy buttons never expire, and there is no cap on order value.
 - A network error at the moment of the daily login can leave the session unrestored.
 

@@ -169,6 +169,9 @@ class MstockClient:
             body = resp.json()
         except ValueError:
             raise MstockReplyError(f"Reply was not JSON (HTTP {resp.status_code})")
+        # order replies come wrapped in a one-item list: [{"status": ..., "data": ...}]
+        if isinstance(body, list) and len(body) == 1 and isinstance(body[0], dict) and "status" in body[0]:
+            body = body[0]
         if isinstance(body, dict) and body.get("status") == "success":
             return body.get("data")
         # HTTP 200 that is neither "success" nor a clear "error" with a reason: we cannot tell what mStock did.
@@ -300,7 +303,8 @@ class MstockClient:
             data = self._call("POST", f"/orders/{self.cfg.variety}", order)
             order_id = data.get("order_id") if isinstance(data, dict) else None
             if not order_id:
-                return False, "mStock accepted the call but sent no order_id."
+                return False, (f"{UNCERTAIN_PREFIX} mStock accepted the call but sent no order_id. "
+                               "Check your mStock app before trying again.")
             logger.info(f"Order placed. Order ID: {order_id}")
             return True, f"Success: Order ID {order_id}"
         except (OSError, MstockReplyError) as e:

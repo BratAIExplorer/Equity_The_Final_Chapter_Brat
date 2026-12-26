@@ -254,7 +254,7 @@ for label, route in (("timeout", _rq.Timeout("slow")), ("dropped connection", Co
     check(f"{label} on an order is marked UNCERTAIN, not plain failure", good is False and msg.startswith("UNCERTAIN:") and "Check your mStock app" in msg)
 # the 21-Dec "Auto-Sell Failed: HTTP 200" bug: mStock said HTTP 200 but not in a shape we read
 for label, body in (("no message", {"status": "error", "data": None}), ("odd status", {"status": "Success", "data": {"order_id": "5"}}),
-                    ("a list", [{"status": "success", "data": {"order_id": "5"}}]), ("empty dict", {})):
+                    ("a two-item list", [{"status": "success"}, {"status": "error"}]), ("empty dict", {})):
     c, _ = logged_in(order_routes(Resp(body, 200)))
     good, msg = c.place_order("TCS", "NSE", 1, "SELL")
     check(f"HTTP 200 with {label} is UNCERTAIN, and says what came back", good is False and msg.startswith("UNCERTAIN:")
@@ -503,6 +503,17 @@ check("check script lists today's orders", "PASS order book: 2" in text and "Rej
 out = []
 c, _ = auto_client({**READ_ROUTES, ("GET", "/orders"): ok_([])})
 check("check script passes with no orders today", mstock_check.run_checks(c, say=out.append, ask=lambda _: "") is True and any("order book: 0" in l for l in out))
+
+# --- 12. mStock wraps the order reply in a one-item list (seen live 2026-12-22 and 12-23)
+def listed(row): return Resp([row])
+c, _ = logged_in(order_routes(listed({"status": "success", "data": {"order_id": "555"}})))
+check("list-wrapped order reply is read as accepted", c.place_order("BSE", "NSE", 5, "SELL") == (True, "Success: Order ID 555"))
+c, _ = logged_in(order_routes(listed({"status": "error", "message": "RMS: qty not available", "data": None})))
+done, why = c.place_order("BSE", "NSE", 5, "SELL")
+check("list-wrapped refusal shows mStock's reason", not done and why == "RMS: qty not available")
+c, _ = logged_in(order_routes(listed({"status": "success", "data": {}})))
+done, why = c.place_order("BSE", "NSE", 5, "SELL")
+check("success with no order_id is UNCERTAIN, never retried", not done and why.startswith("UNCERTAIN:"))
 
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

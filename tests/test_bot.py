@@ -180,6 +180,7 @@ check("position and custom rule cleared after sell",
 b.send_daily_summary(b.load_state())
 check("daily summary lists the buy and the sell", "Daily Summary" in msgs[-1] and msgs[-1].count("KPIT") >= 2)
 
+b.tap_block_until.clear()
 fc.place_order = lambda *a: (False, "rejected by broker")
 press("buy:KPIT:1")
 check("broker rejection is reported", "Order Failed" in msgs[-1])
@@ -275,6 +276,101 @@ z.kite = K(ConnectionError("blip")); z.logged_in = True
 check("network blip keeps the Zerodha login", z.validate_session() is True)
 z.kite = K(TokenException("expired"))
 check("expired token logs out", z.validate_session() is False)
+
+# --- 9. the order book decides what the user is told (mStock), and repeat taps are ignored
+b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text) or True
+b.ORDER_CHECK_WAIT = 0
+
+def booked(status, filled=0, price=0.0, why="", qty=10):
+    """A fake broker that accepts every order as ID 77 and then reports the given order-book row."""
+    c = client()
+    def place(sym, ex, q, action):
+        c.sent.append((sym, q, action)); return True, "Success: Order ID 77"
+    c.sent = []
+    c.place_order = place
+    c.orders = lambda: [{"order_id": "77", "status": status, "filled": filled, "quantity": qty,
+                       "average_price": price, "message": why}]
+    return c
+
+def today_trades():
+    day = datetime.datetime.now(b.IST).strftime('%Y-%m-%d')
+    return b.load_state().get("daily_trades", {}).get(day, {"buys": [], "sells": []})
+
+def fresh():
+    b.tap_block_until.clear(); b.sell_retry_after.clear(); b.save_state({}); msgs.clear()
+
+fresh(); c = booked("Complete", 10, 601.5)
+press("buy:FIL:10:1.00:2.00:0.50")
+check("filled buy says BOUGHT with the fill price", "BOUGHT 10" in msgs[-1] and "601.5" in msgs[-1])
+check("filled buy recorded at the fill price", b.load_state()["tracked_positions"]["FIL"]["buy_price"] == 601.5)
+press("buy:FIL:10:1.00:2.00:0.50")
+check("second tap is ignored", len(c.sent) == 1 and "Ignored" in msgs[-1])
+
+fresh(); c = booked("Rejected", why="FUND LIMIT INSUFFICIENT")
+press("buy:REJ:10")
+check("rejected buy is reported with the reason", "Order Failed" in msgs[-1] and "FUND LIMIT" in msgs[-1])
+check("rejected buy is not logged or tracked",
+      today_trades()["buys"] == [] and "REJ" not in b.load_state().get("tracked_positions", {}))
+press("buy:REJ:10")
+check("a rejected order can be tried again at once", len(c.sent) == 2)
+
+fresh(); c = booked("Pending")
+press("buy:PEN:10")
+check("pending buy says NOT CONFIRMED", "NOT CONFIRMED" in msgs[-1])
+check("pending buy is marked unconfirmed in the log", today_trades()["buys"][0]["unconfirmed"])
+
+fresh(); c = booked("x"); c.orders = lambda: (_ for _ in ()).throw(RuntimeError("down"))
+press("sell:ERR:10")
+check("unreadable order book means NOT CONFIRMED", "NOT CONFIRMED" in msgs[-1])
+check("auto-sell will not add a second order after an unconfirmed manual sell", b.autosell_blocked("ERR"))
+
+fresh(); c = booked("Cancelled", filled=4, price=50.0)
+press("buy:PART:10")
+check("part fill reports only what was bought", "BOUGHT 4" in msgs[-1] and today_trades()["buys"][0]["qty"] == 4)
+
+fresh(); c = client(); c.place_order = lambda *a: c.orders.append(a) or (False, "UNCERTAIN: timeout")
+press("buy:UNC:1"); press("buy:UNC:1")
+check("tap after an uncertain order is ignored", len(c.orders) == 1 and "Ignored" in msgs[-1])
+
+fresh(); b.handle_sell_command("setsell AUT 100"); msgs.clear()
+c = booked("Rejected", why="no CDSL authorisation"); c.kite.holdings = lambda: [dict(row, tradingsymbol="AUT")]
+b.check_and_autosell_holdings()
+check("rejected auto-sell is reported as failed", "Auto-Sell NOT done" in msgs[-1] and "CDSL" in msgs[-1])
+check("rejected auto-sell books no profit and keeps the custom rule",
+      today_trades()["sells"] == [] and "AUT" in b.load_state().get("custom_sell", {}))
+
+fresh(); c = booked("Pending"); c.kite.holdings = lambda: [dict(row, tradingsymbol="AUP")]
+b.check_and_autosell_holdings()
+check("pending auto-sell does not claim a booked profit",
+      "NOT CONFIRMED" in msgs[-1] and b.load_state().get("cumulative_pnl", 0.0) == 0.0)
+b.send_daily_summary(b.load_state())
+check("daily report marks it unconfirmed and books nothing", "not confirmed" in msgs[-1] and "Total Realized P&L: " not in msgs[-1].replace("Cumulative", ""))
+
+fresh(); c = booked("Complete", 5, 12.0, qty=5); c.kite.holdings = lambda: [dict(row, tradingsymbol="AUF")]
+b.check_and_autosell_holdings()
+check("filled auto-sell books the profit", "Profit Booked" in msgs[-1] and b.load_state()["cumulative_pnl"] == 400.0)
+
+# --- 10. gaps found in review
+fresh(); b.handle_sell_command("setsell KEEP @4200"); c = booked("Pending"); press("sell:KEEP:10")
+check("a pending sell keeps the custom rule", "KEEP" in b.load_state()["custom_sell"])
+
+fresh(); c = booked("Pending"); press("buy:RTY:10"); b.tap_block_until.clear()
+c = booked("Complete", 10, 5.0); press("buy:RTY:10")
+check("a confirmed retry replaces the unconfirmed log line",
+      len(today_trades()["buys"]) == 1 and not today_trades()["buys"][0].get("unconfirmed"))
+
+fresh(); c = booked("Pending"); c.kite.holdings = lambda: [dict(row, tradingsymbol="APT")]
+b.check_and_autosell_holdings(); n = len(c.sent); press("sell:APT:5")
+check("Sell tap is ignored while an auto-sell is pending", len(c.sent) == n and "Ignored" in msgs[-1])
+
+fresh(); b.save_state({"tracked_positions": {"HALF": {"qty": 10, "buy_price": 40.0}}})
+c = booked("Cancelled", filled=4, price=50.0); press("sell:HALF:10")
+check("part fill says how many were NOT done", "4 of 10" in msgs[-1])
+check("part sell keeps watching the rest", b.load_state()["tracked_positions"]["HALF"]["qty"] == 6)
+
+fresh(); c = booked("Cancelled", filled=2, price=12.0, qty=5); c.kite.holdings = lambda: [dict(row, tradingsymbol="APF")]
+b.check_and_autosell_holdings()
+check("part auto-sell says how many were NOT sold", "2 of 5" in msgs[-1])
 
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)
