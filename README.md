@@ -32,6 +32,7 @@ broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or f
 | Auto-sell | **Every** holding/position in the broker account at Rs.300 profit or more |
 | Your own sell rule | `setsell TCS 800` (profit), `setsell TCS @4200` (price), `clearsell TCS`, `sells` |
 | Daily report | 3:45 PM IST: today's buys and sells, total booked profit, open holdings |
+| Hold | `hold TCS INFY` = auto-sell never touches these, until `unhold TCS`. `holds` lists them. Your own Sell button still works |
 | Trade diary | Every signal and order goes into `trade_diary.csv` on the server (not in GitHub) |
 | Score and report | Friday 3:45 PM IST, or send `score`, or tap 📒 Score & Report: a score message plus a one-page report file (health, holdings worst first, latest trades) |
 | Menu buttons (bottom of chat) | 📊 Check Status, 📈 Daily Summary, 🎯 Sell Rules, 🔑 Login. Read-only: they never buy or sell. Send `menu` if the buttons are hidden. |

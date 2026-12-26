@@ -866,8 +866,10 @@ def send_daily_summary(state, record=True):
     if success and not record:
         return
     if success:
-        state["last_summary_date"] = today_str
-        save_state(state)
+        with STATE_LOCK:
+            latest = load_state()       # fresh copy: a command may have been saved while we were sending
+            latest["last_summary_date"] = today_str
+            save_state(latest)
         logger.info("Daily Summary report sent successfully.")
     else:
         logger.error("Failed to send Daily Summary report.")
@@ -882,9 +884,47 @@ def autosell_gave_up(symbol):
     day, count = sell_rejects.get(symbol, ("", 0))
     return day == datetime.datetime.now(IST).strftime('%Y-%m-%d') and count >= MAX_SELL_REJECTS
 
+def held_symbols():
+    """Stocks the owner put on hold: auto-sell never touches them."""
+    return load_state().get("held", [])
+
+def handle_hold_command(text):
+    """Handles: hold SYM [SYM ...] | unhold SYM [SYM ...] | holds"""
+    parts = text.split()
+    cmd = parts[0].lower()
+    names = [n.upper().removesuffix("-EQ") for n in " ".join(parts[1:]).replace(",", " ").split()]
+    state = load_state()
+    held = set(state.get("held", []))
+    note = ""
+    if cmd == "hold" and names:
+        held |= set(names)
+        try:
+            missing = [n for n in names if n not in {r["tradingsymbol"] for r in open_rows()}]
+            if missing:
+                note = f"\n⚠️ {', '.join(missing)}: not found in your account. Check the spelling."
+        except Exception as e:
+            logger.warning(f"Could not check held names against the account: {e}")
+            note = "\n(Could not check the names against your account. Check the spelling.)"
+    elif cmd == "unhold" and names:
+        held -= set(names)
+        note = "\nAuto-sell may sell these right away if they are already at their target."
+    elif cmd != "holds":
+        send_telegram_message("Use: `hold TCS INFY`, `unhold TCS`, or `holds`.")
+        return
+    state["held"] = sorted(held)
+    save_state(state)
+    if set(held_symbols()) != held:     # read it back: auto-sell only knows what is in the file
+        send_telegram_message("❌ Hold change NOT saved (the server could not write it). Auto-sell may still act. "
+                              "Send `holds` to see what is really on hold.")
+        return
+    listed = ", ".join(state["held"]) or "nothing"
+    send_telegram_message(f"✋ On hold (auto-sell will not touch): {listed}{note}")
+
 def autosell_blocked(symbol):
     """True if an auto-sell order already went out today, was rejected a moment ago, or was rejected too often today."""
     now = datetime.datetime.now(IST)
+    if symbol in held_symbols():
+        return True
     if load_state().get("autosell_sent", {}).get(symbol) == now.strftime('%Y-%m-%d'):
         return True
     if autosell_gave_up(symbol):   # rejected too often today
@@ -928,11 +968,12 @@ def handle_sell_command(text):
     state = load_state()
     rules = state.setdefault("custom_sell", {})
     if cmd == "sells":
+        on_hold = f"\n✋ On hold (never auto-sold): {', '.join(held_symbols())}" if held_symbols() else ""
         if not rules:
-            send_telegram_message(f"No custom sell rules. Every stock sells at Rs.{DEFAULT_SELL_PROFIT:.0f} profit.")
+            send_telegram_message(f"No custom sell rules. Every stock sells at Rs.{DEFAULT_SELL_PROFIT:.0f} profit.{on_hold}")
         else:
             lines = [f"{k}: " + (f"profit Rs.{v['value']:.2f}" if v["type"] == "profit" else f"price Rs.{v['value']:.2f}") for k, v in rules.items()]
-            send_telegram_message("Custom sell rules:\n" + "\n".join(lines) + f"\nAll others: Rs.{DEFAULT_SELL_PROFIT:.0f} profit.")
+            send_telegram_message("Custom sell rules:\n" + "\n".join(lines) + f"\nAll others: Rs.{DEFAULT_SELL_PROFIT:.0f} profit." + on_hold)
         return
     if cmd == "clearsell" and len(parts) == 2:
         sym = parts[1].upper()
@@ -958,6 +999,8 @@ def handle_sell_command(text):
         if kind == "profit" and value <= DEFAULT_SELL_PROFIT:
             note = f"\nNote: this is not above the default Rs.{DEFAULT_SELL_PROFIT:.0f}."
         what = f"profit reaches Rs.{value:.2f}" if kind == "profit" else f"price reaches Rs.{value:.2f}"
+        if sym in held_symbols():
+            note += f"\n⚠️ {sym} is on hold, so nothing will auto-sell until you send `unhold {sym}`."
         send_telegram_message(f"Custom sell saved for {sym}: auto-sell when {what}. Other stocks still sell at Rs.{DEFAULT_SELL_PROFIT:.0f} profit.{note}")
         return
     send_telegram_message("Use: `setsell SYMBOL 800` (profit), `setsell SYMBOL @4200` (price), `clearsell SYMBOL`, or `sells`.")
@@ -1697,6 +1740,9 @@ def handle_text_message(message):
     if text.split()[:1] and text.split()[0].lower() in ("setsell", "clearsell", "sells"):
         handle_sell_command(text)
         return
+    if text.split()[:1] and text.split()[0].lower() in ("hold", "unhold", "holds"):
+        handle_hold_command(text)
+        return
 
     # Check if user pasted a token/URL/OTP or typed 'login'
     if broker_client and broker_client.looks_like_login_input(text):
@@ -1743,6 +1789,7 @@ def status_lines():
     today = datetime.datetime.now(IST).strftime('%Y-%m-%d')
     sold_today = [s for s, d in state.get("autosell_sent", {}).items() if d == today]
     lines.append(f"🎯 Auto-sell: Rs.{DEFAULT_SELL_PROFIT:.0f} profit default, {len(state.get('custom_sell', {}))} custom rule(s)")
+    lines.append(f"✋ On hold: {', '.join(held_symbols()) or 'nothing'}")
     lines.append(f"💸 Auto-sells sent today: {len(sold_today)}" + (f" ({', '.join(sold_today)})" if sold_today else ""))
     lines.append(f"📌 Tracked buys: {len(state.get('tracked_positions', {}))}")
     return lines

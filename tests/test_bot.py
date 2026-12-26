@@ -428,5 +428,43 @@ check("no weekly score on Thursday", msgs == [])
 b.send_weekly_score_if_due(friday); b.send_weekly_score_if_due(friday + datetime.timedelta(minutes=5))
 check("weekly score goes once on Friday after 3:45", sum("Weekly Score" in m for m in msgs) == 1)
 
+# --- 13. hold: auto-sell never touches these
+fresh(); b.sell_rejects.clear()
+held_row = dict(row, tradingsymbol="KEEPME")
+c = client([held_row, dict(row, tradingsymbol="SELLME")],
+           net=[{"tradingsymbol": "POSKEEP", "quantity": 3, "unrealised": 900.0, "last_price": 10}])
+typed("hold keepme POSKEEP-EQ")
+check("hold saves the names, tidied", b.load_state()["held"] == ["KEEPME", "POSKEEP"])
+check("hold says which names are not in the account", "not found" not in msgs[-1])
+b.check_and_autosell_holdings()
+check("held stocks are not auto-sold, others are", [o[0] for o in c.orders] == ["SELLME"])
+typed("setsell KEEPME 100")
+check("a sell rule on a held stock warns that hold wins", "on hold" in msgs[-1])
+b.check_and_autosell_holdings()
+check("hold beats a sell rule", [o[0] for o in c.orders] == ["SELLME"])
+press("sell:KEEPME:5")
+check("your own Sell button still works on a held stock", c.orders[-1][0] == "KEEPME")
+check("a sell does not remove the hold", "KEEPME" in b.load_state()["held"])
+typed("hold TYPOO")
+check("a name not in the account is flagged", "not found" in msgs[-1] and "TYPOO" in msgs[-1])
+typed("holds")
+check("holds lists them", "KEEPME" in msgs[-1] and "POSKEEP" in msgs[-1])
+typed("sells")
+check("sell rules list shows the holds too", "On hold" in msgs[-1])
+typed("unhold KEEPME TYPOO")
+check("unhold removes and warns it can sell at once", b.load_state()["held"] == ["POSKEEP"] and "right away" in msgs[-1])
+typed("hold", chat=999); typed("unhold POSKEEP", chat=999)
+check("stranger cannot unhold", b.load_state()["held"] == ["POSKEEP"])
+
+b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text) or True
+old_copy = b.load_state(); typed("hold LATE")
+b.send_daily_summary(old_copy)
+check("a hold typed while the daily summary is sending is not lost", "LATE" in b.load_state()["held"])
+_save = b.save_state; b.save_state = lambda state: None          # the disk refuses the write
+msgs.clear(); typed("hold NOSAVE")
+b.save_state = _save
+check("a hold that could not be saved is not reported as on hold",
+      "NOT saved" in msgs[-1] and "NOSAVE" not in b.load_state()["held"])
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)
