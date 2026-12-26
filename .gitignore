@@ -20,6 +20,7 @@ __pycache__/
 .env.*
 
 watchdog_state.json
+market_days.json
 heartbeat.txt
 trade_diary.csv
 *.tmp

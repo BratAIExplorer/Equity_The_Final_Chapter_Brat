@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 import threading
 from broker import make_broker
+import market_calendar
 import trade_diary
 
 # Global Broker variables
@@ -344,16 +345,10 @@ def analyze_stock(symbol, close_series, ltp, timeframe="daily"):
         # Get today's date in IST
         today_ist = datetime.datetime.now(IST).date()
         
-        # Check if today is a weekday (Monday-Friday)
-        is_weekday = today_ist.weekday() < 5
-        
-        # Check if we are past market open (9:15 AM IST)
-        now_ist_time = datetime.datetime.now(IST).time()
-        is_after_market_open = now_ist_time >= datetime.time(9, 15)
-        
-        # If today is a weekday and we are past market open, the latest trading day is today.
-        # Otherwise, the latest trading day is the latest date that yfinance returned.
-        if is_weekday and is_after_market_open:
+        # If today is a trading day and the market has opened, the latest trading day is today.
+        # Otherwise (weekend, holiday, before open), it is the latest date that yfinance returned.
+        hours = market_calendar.session(today_ist)
+        if hours and datetime.datetime.now(IST).time() >= hours[0]:
             target_date = today_ist
         else:
             target_date = latest_date_in_db
@@ -1336,18 +1331,17 @@ def run_scan_cycle(state):
     else:
         logger.error(f"Scan got data for only {have_history} of {len(symbols)} stocks.")
 
-# Check if current time is within Indian market hours (9:15 - 15:30 IST, Mon-Fri)
+# Is the NSE open right now? Weekends, holidays and your openday/closeday changes: see market_calendar.py
 def is_market_hours():
-    now = datetime.datetime.now(IST)
-    # Weekday 0-4 is Mon-Fri, 5-6 is Sat-Sun
-    if now.weekday() >= 5:
+    return market_calendar.is_open(datetime.datetime.now(IST))
+
+def summary_due(now):
+    """Daily summary: on trading days, from 3:45 PM, or 15 minutes after a late special session ends."""
+    hours = market_calendar.session(now.date())
+    if not hours:
         return False
-        
-    start_time = datetime.time(9, 15)
-    end_time = datetime.time(15, 30)
-    current_time = now.time()
-    
-    return start_time <= current_time <= end_time
+    after_close = (datetime.datetime.combine(now.date(), hours[1]) + datetime.timedelta(minutes=15)).time()
+    return now.time() >= max(datetime.time(15, 45), after_close)
 
 # Remember the broker session so a restart can reuse it
 def save_broker_login(access_token):
@@ -1370,6 +1364,22 @@ def retry_auto_login_if_needed():
         return False
     _last_autologin_try = time.time()
     return trigger_broker_login(force=False)
+
+# mStock's pass dies overnight. Get a new one on each trading day; on holidays the owner taps Login.
+DAILY_LOGIN_AT = datetime.time(9, 0)    # India time
+
+def daily_login_if_due(now):
+    global _last_autologin_try
+    if not (broker_client and getattr(broker_client, "can_auto_login", False)) or now.time() < DAILY_LOGIN_AT:
+        return
+    if not market_calendar.session(now.date()):
+        return
+    if load_state().get("last_login_date") == now.strftime('%Y-%m-%d'):
+        return
+    if time.time() - _last_autologin_try < AUTOLOGIN_RETRY_SECONDS:
+        return
+    _last_autologin_try = time.time()
+    trigger_broker_login(force=False)   # says success or (once a day) failure on Telegram
 
 # Log in with no human when the broker can make its own login code (mStock TOTP + secret in .env)
 def try_auto_login():
@@ -1744,6 +1754,10 @@ def handle_text_message(message):
         handle_hold_command(text)
         return
 
+    if text.split()[:1] and text.split()[0].lower() in ("openday", "closeday", "resetday", "days"):
+        send_telegram_message(market_calendar.command(text, datetime.datetime.now(IST).date()))
+        return
+
     # Check if user pasted a token/URL/OTP or typed 'login'
     if broker_client and broker_client.looks_like_login_input(text):
         name = broker_client.name
@@ -1971,13 +1985,21 @@ def main():
         logger.warning(f"Order placement is disabled: {why}.")
         send_telegram_message(f"🤖 *MACD Crossover Scanner Bot Started Online* (Broker Disabled: {why})")
     
+    warned_day = ""
     while True:
         try:
             now = datetime.datetime.now(IST)
             today_str = now.strftime('%Y-%m-%d')
             
-            # Trigger Daily Summary at or after 3:45 PM IST on weekdays
-            if now.weekday() < 5 and now.time() >= datetime.time(15, 45):
+            warning = market_calendar.coverage_warning(now.date())
+            if warning and warned_day != today_str:
+                send_telegram_message(warning)
+                warned_day = today_str
+
+            daily_login_if_due(now)
+
+            # Daily Summary after the close, on trading days only
+            if summary_due(now):
                 state = load_state()
                 if state.get("last_summary_date") != today_str:
                     logger.info("Triggering Daily Summary report...")

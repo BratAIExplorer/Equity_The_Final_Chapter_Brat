@@ -18,19 +18,23 @@ import pytz
 import requests
 from dotenv import load_dotenv
 
+import market_calendar
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 IST = pytz.timezone("Asia/Kolkata")
 HEARTBEAT = os.path.join(HERE, "heartbeat.txt")
 MARKS = os.path.join(HERE, "watchdog_state.json")
 STALE_MINUTES = 20
 REPEAT_WARNING_MINUTES = 60
-CHECK_FROM = datetime.time(9, 40)    # market opens 9:15; give the first scan time
-CHECK_UNTIL = datetime.time(15, 30)
 
 
 def decide(now: datetime.datetime, last_beat: "datetime.datetime | None", marks: dict) -> "tuple[str | None, dict]":
     """Return (message to send or None, new marks). Pure function, so it can be tested."""
-    if now.weekday() >= 5 or not CHECK_FROM <= now.time() <= CHECK_UNTIL:
+    hours = market_calendar.session(now.date())     # holidays and special days: see market_calendar.py
+    if not hours:
+        return None, marks
+    check_from = (datetime.datetime.combine(now.date(), hours[0]) + datetime.timedelta(minutes=25)).time()
+    if not check_from <= now.time() <= hours[1]:
         return None, marks
     age = None if last_beat is None else (now - last_beat).total_seconds() / 60
     if age is None or age > STALE_MINUTES:

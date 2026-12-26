@@ -466,5 +466,44 @@ b.save_state = _save
 check("a hold that could not be saved is not reported as on hold",
       "NOT saved" in msgs[-1] and "NOSAVE" not in b.load_state()["held"])
 
+# --- market calendar, wired into the bot
+b.market_calendar.DAYS_FILE = os.path.abspath("market_days.json")
+def ist(y, mo, d, h, m): return b.IST.localize(datetime.datetime(y, mo, d, h, m))
+msgs.clear(); typed("openday 2099-01-03 18:00 19:00", chat=999)
+check("stranger cannot open a day", not msgs and b.market_calendar.load_days() == {})
+typed("openday 2099-01-03 18:00 19:00")
+check("openday typed in Telegram is saved", "OPEN" in msgs[-1] and "2099-01-03" in b.market_calendar.load_days())
+check("no daily summary on a holiday", not b.summary_due(ist(2026, 12, 25, 16, 0)))
+check("daily summary at 3:45 on a normal day", b.summary_due(ist(2026, 12, 24, 15, 45)))
+check("late session: no summary before it ends", not b.summary_due(ist(2099, 1, 3, 16, 0)))
+check("late session: summary after it ends", b.summary_due(ist(2099, 1, 3, 19, 20)))
+
+# --- automatic login, trading days only
+class AutoBroker:
+    name = "mStock"; can_auto_login = True; logged_in = True; calls = 0; token = "tok"
+    def auto_login(self):
+        self.calls += 1
+        return self.token
+    def login_prompt(self): return None
+def clock(day, h, m): return b.IST.localize(datetime.datetime(2026, 12, day, h, m))
+ab = AutoBroker(); b.broker_client = ab; b._last_autologin_try = 0.0
+b.daily_login_if_due(clock(24, 8, 59))
+check("no daily login before 9:00", ab.calls == 0)
+s = b.load_state(); s["last_login_date"] = "2000-01-01"; b.save_state(s)
+b.daily_login_if_due(clock(25, 9, 0)); b.daily_login_if_due(clock(26, 9, 0))
+check("no automatic login on a holiday or a Saturday", ab.calls == 0)
+msgs.clear(); b.daily_login_if_due(clock(24, 9, 0))
+check("logs in on a trading day even though it looks logged in", ab.calls == 1 and "Login Successful" in msgs[-1])
+today = datetime.datetime.now(b.IST).strftime("%Y-%m-%d")
+s = b.load_state(); s["last_login_date"] = "2026-12-28"; b.save_state(s)
+b._last_autologin_try = 0.0
+b.daily_login_if_due(clock(28, 10, 0))
+check("only one login a day", ab.calls == 1)
+ab.token = None; msgs.clear(); b._last_autologin_try = 0.0
+b.daily_login_if_due(clock(29, 9, 0))
+check("a failed login is reported", ab.calls == 2 and "login failed" in msgs[-1])
+b.daily_login_if_due(clock(29, 9, 1))
+check("no retry inside 10 minutes", ab.calls == 2)
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)
