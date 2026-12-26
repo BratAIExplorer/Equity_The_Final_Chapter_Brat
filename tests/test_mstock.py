@@ -383,6 +383,16 @@ b.sell_retry_after.clear()
 b.check_and_autosell_holdings()
 check("a clear rejection alert has a headline, the reason and the next step",
       any("Auto-Sell NOT done: MAHABANK" in m and "SCRIP LIMIT" in m and "nothing was sold" in m and "10 minutes" in m for m in msgs))
+
+# a stock rejected again and again: stop after 2 tries a day, and say so once
+msgs.clear()
+b.sell_retry_after.clear(); b.check_and_autosell_holdings()      # 2nd rejection today
+b.sell_retry_after.clear(); b.check_and_autosell_holdings()      # pretend 10 min passed: must not try a 3rd time
+tries = [x for x in http.calls if x["path"] == "/orders/regular"]
+check("rejected stock: at most 2 tries a day", len(tries) == 2)
+check("2nd rejection alert says the bot is giving up for today",
+      len(msgs) == 1 and "giving up for today" in msgs[0] and "Auto-Sell NOT done: MAHABANK" in msgs[0])
+b.sell_rejects.clear(); b.sell_retry_after.clear()
 # Daily Summary must not list shares already sold today (same guard as auto-sell)
 def summary_text(net):
     msgs.clear()

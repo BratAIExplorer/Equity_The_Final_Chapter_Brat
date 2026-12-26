@@ -372,5 +372,12 @@ fresh(); c = booked("Cancelled", filled=2, price=12.0, qty=5); c.kite.holdings =
 b.check_and_autosell_holdings()
 check("part auto-sell says how many were NOT sold", "2 of 5" in msgs[-1])
 
+# --- 11. two order-book rejections and auto-sell gives up for the day
+fresh(); b.sell_rejects.clear(); c = booked("Rejected", why="no CDSL authorisation"); c.kite.holdings = lambda: [dict(row, tradingsymbol="TWO")]
+b.check_and_autosell_holdings(); b.sell_retry_after.clear(); b.check_and_autosell_holdings()
+check("second order-book rejection says it is giving up", "giving up for today" in msgs[-1])
+b.sell_retry_after.clear(); b.check_and_autosell_holdings()
+check("no third try after two order-book rejections", len(c.sent) == 2)
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

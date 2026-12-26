@@ -895,17 +895,28 @@ def send_daily_summary(state, record=True):
 # Scan current holdings and positions for ₹300 profit target
 SELL_RETRY_MINUTES = 10
 sell_retry_after = {}   # symbol -> time before which a rejected auto-sell is not retried
+MAX_SELL_REJECTS = 2    # after this many clear rejections of one stock in a day, stop trying until tomorrow
+sell_rejects = {}       # symbol -> (date, rejections that day)
+
+def autosell_gave_up(symbol):
+    day, count = sell_rejects.get(symbol, ("", 0))
+    return day == datetime.datetime.now(IST).strftime('%Y-%m-%d') and count >= MAX_SELL_REJECTS
 
 def autosell_blocked(symbol):
-    """True if an auto-sell order already went out today, or one was rejected a moment ago."""
+    """True if an auto-sell order already went out today, was rejected a moment ago, or was rejected too often today."""
     now = datetime.datetime.now(IST)
     if load_state().get("autosell_sent", {}).get(symbol) == now.strftime('%Y-%m-%d'):
+        return True
+    if autosell_gave_up(symbol):   # rejected too often today
         return True
     return symbol in sell_retry_after and now < sell_retry_after[symbol]
 
 def note_autosell(symbol, accepted):
     now = datetime.datetime.now(IST)
     if not accepted:
+        today = now.strftime('%Y-%m-%d')
+        day, count = sell_rejects.get(symbol, (today, 0))
+        sell_rejects[symbol] = (today, (count if day == today else 0) + 1)
         sell_retry_after[symbol] = now + datetime.timedelta(minutes=SELL_RETRY_MINUTES)
         return
     state = load_state()
@@ -986,9 +997,13 @@ def autosell_failed_text(kind, symbol, qty, msg):
         return (f"⚠️ *Auto-Sell UNCLEAR: {symbol}* ({kind}, {qty} shares)\n\n"
                 f"● *What happened*: `{msg}`\n"
                 f"● *Next*: the bot will NOT try again today. Check your {broker_client.name} app to see if it sold.")
+    if autosell_gave_up(symbol):
+        nxt = f"nothing was sold. Rejected {MAX_SELL_REJECTS} times today, so the bot is giving up for today."
+    else:
+        nxt = f"nothing was sold. The bot tries again in {SELL_RETRY_MINUTES} minutes."
     return (f"❌ *Auto-Sell NOT done: {symbol}* ({kind}, {qty} shares)\n\n"
             f"● *Reason*: `{msg}`\n"
-            f"● *Next*: nothing was sold. The bot tries again in {SELL_RETRY_MINUTES} minutes.")
+            f"● *Next*: {nxt}")
 
 def drop_sold(tracked_positions, symbol, qty, fill):
     """Stop tracking a sold stock; after a part fill keep watching what was not sold."""
