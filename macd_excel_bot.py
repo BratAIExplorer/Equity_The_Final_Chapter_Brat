@@ -848,7 +848,7 @@ def send_daily_summary(state, record=True):
             for row in open_rows():
                 total_holdings_value += row["quantity"] * row["last_price"]
                 total_unrealized_pnl += row["pnl"]
-                portfolio_details += f"• **{row['tradingsymbol']}** ({row['kind']}): {row['quantity']} Qty | P&L: {format_rs(row['pnl'])}\n"
+                portfolio_details += f"• **{row['tradingsymbol']}** ({row['kind']}): {row['quantity']} Qty | Price: {format_rs(row['last_price'] or None)} | P&L: {format_rs(row['pnl'])}\n"
         except Exception as ex:
             logger.error(f"Error fetching portfolio snapshot for daily summary: {ex}")
             portfolio_details = "⚠️ *Failed to fetch live portfolio snapshot.*"
