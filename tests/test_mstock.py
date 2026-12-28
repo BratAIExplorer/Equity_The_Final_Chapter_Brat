@@ -400,10 +400,10 @@ check("2nd rejection alert says the bot is giving up for today",
       len(msgs) == 1 and "giving up for today" in msgs[0] and "Auto-Sell NOT done: MAHABANK" in msgs[0])
 b.sell_rejects.clear(); b.sell_retry_after.clear()
 # Daily Summary must not list shares already sold today (same guard as auto-sell)
-def summary_text(net):
+def summary_text(net, **changes):
     msgs.clear()
     c, _ = logged_in({
-        ("GET", "/portfolio/holdings"): ok_(HOLD + [dict(HOLD[0], quantity=5)]),   # same stock in two rows
+        ("GET", "/portfolio/holdings"): ok_([dict(h, **changes) for h in HOLD + [dict(HOLD[0], quantity=5)]]),   # same stock in two rows
         ("GET", "/instruments/scriptmaster"): Resp(None, 200, SCRIPT_MASTER),
         ("GET", "/portfolio/positions"): ok_({"net": net, "day": None})})
     b.broker_client = c
@@ -415,6 +415,8 @@ check("summary: sold-today shares are taken off (10 sold of 10+5 -> 5 left, one 
       txt.count("MAHABANK") == 1 and "MAHABANK** (Holding): 5 Qty" in txt)
 txt = summary_text([])
 check("summary: nothing sold today -> both rows listed as before", txt.count("MAHABANK") == 2)
+check("summary: each line shows the current price", txt.count(f"Qty | Price: {b.format_rs(HOLD[0]['last_price'])} | P&L:") == 2)
+check("summary: a missing price says N/A, not zero", summary_text([], last_price=0).count("| Price: N/A |") == 3)
 check("holding partly sold today: only the rest is sold", len(part) == 1 and part[0]["data"]["quantity"] == "6")
 
 # automatic TOTP login through the bot's own login trigger
