@@ -11,13 +11,13 @@ Full rules: [PROJECT_MANIFEST.md](PROJECT_MANIFEST.md).
 (`mstock_check.py`, all PASS, no orders placed). **Not yet verified live:** placing an order, the `-EQ` suffix.
 
 **Built and tested on a pretend mStock API (no real order has been sent):**
-alerts with Buy/Sell buttons, auto-sell at Rs.300 (or your own rule), daily report, watchman, mStock Type A
+alerts with Buy/Sell buttons, auto-sell at a 10% gain (or your own rule), daily report, watchman, mStock Type A
 broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or fully automatic TOTP, a
 "may have gone through" guard so a timed-out order is never sent twice, and a read-only live check script.
 
 **Next steps, in order:**
 1. Done 2026-12-21: secret in the server `.env`, `mstock_check.py` passes (login, holdings, positions).
-2. **Decide the auto-sell rule before the market opens.** It sells EVERY holding at Rs.300 profit or more, including long-term ones. Either accept that, or limit it to shares bought through the bot (small code change), or stop the bot (`pm2 stop brat-equity-bot`).
+2. **Decide the auto-sell rule before the market opens.** It sells EVERY holding that is up 10% or more on what you paid, including long-term ones. Either accept that, or limit it to shares bought through the bot (small code change), or stop the bot (`pm2 stop brat-equity-bot`).
 3. Send one small real order. If it is refused, change `MSTOCK_SYMBOL_SUFFIX` (`-EQ` or blank) in `.env`.
 4. Only then leave auto-sell on for the whole account.
 5. IP registration: the server's IP worked for reads, so it is probably not needed; confirm with mStock only if orders are refused.
@@ -29,7 +29,7 @@ broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or f
 | When it scans | Monday to Friday, 9:15 AM to 3:30 PM IST, about every 5 minutes |
 | Signal | Daily chart MACD cross, today or the previous trading day, price above 200 EMA |
 | Buy | Only when you tap Buy. Market order at the live price; quantity as shown in the alert |
-| Auto-sell | **Every** holding/position in the broker account at Rs.300 profit or more |
+| Auto-sell | **Every** holding/position in the broker account that is up 10% or more on cost |
 | Your own sell rule | `setsell TCS 800` (profit), `setsell TCS @4200` (price), `clearsell TCS`, `sells` |
 | Daily report | 3:45 PM IST: today's buys and sells, total booked profit, open holdings |
 | Daily login | On trading days at 9:00 AM India time the bot logs in to mStock and tells you on Telegram. Weekends and holidays: tap Login if you want to be connected |

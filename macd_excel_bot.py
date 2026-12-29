@@ -72,8 +72,8 @@ SIGNALS_FROM_DATE = "2026-12-16"
 # Daily chart only. Set True to bring back the weekly scan.
 ENABLE_WEEKLY_SCAN = False
 
-# Default auto-sell: sell when profit on a holding/position reaches this (Rs).
-DEFAULT_SELL_PROFIT = 300.0
+# Default auto-sell: sell when a holding/position is up this much.
+DEFAULT_SELL_PERCENT = 10.0    # default auto-sell: gain on what was paid for the shares
 
 # Load environment variables
 load_dotenv()
@@ -954,7 +954,7 @@ def send_daily_summary(state, record=True):
     else:
         logger.error("Failed to send Daily Summary report.")
 
-# Scan current holdings and positions for ₹300 profit target
+# Scan current holdings and positions for 10% gain target
 SELL_RETRY_MINUTES = 10
 sell_retry_after = {}   # symbol -> time before which a rejected auto-sell is not retried
 MAX_SELL_REJECTS = 2    # after this many clear rejections of one stock in a day, stop trying until tomorrow
@@ -1088,7 +1088,7 @@ def note_autosell(symbol, accepted):
     save_state(state)
 
 def get_sell_rule(symbol):
-    """Per-stock sell rule saved from Telegram, or None for the default Rs.300 rule."""
+    """Per-stock sell rule saved from Telegram, or None for the default 10% gain rule."""
     return load_state().get("custom_sell", {}).get(str(symbol).upper())
 
 _etf_memo = None    # (day, set of ETF symbols or None, when fetched)
@@ -1129,10 +1129,11 @@ def is_company_share(symbol, isin=""):
     etfs = etf_symbols()
     return etfs is not None and symbol not in etfs
 
-def sell_due(rule, pnl, last_price):
+def sell_due(rule, pnl, last_price, qty):
     """True if a holding/position should be auto-sold. rule=None means default."""
     if rule is None:
-        return pnl >= DEFAULT_SELL_PROFIT
+        paid = qty * last_price - pnl if last_price else 0   # pnl = (last - average) * qty
+        return paid > 0 and pnl >= round(paid * DEFAULT_SELL_PERCENT / 100, 2)
     if rule["type"] == "profit":
         return pnl >= rule["value"]
     return bool(last_price) and last_price >= rule["value"]  # type == "price"
@@ -1152,16 +1153,16 @@ def handle_sell_command(text):
     if cmd == "sells":
         on_hold = f"\n✋ On hold (never auto-sold): {', '.join(held_symbols())}" if held_symbols() else ""
         if not rules:
-            send_telegram_message(f"No custom sell rules. Every stock sells at Rs.{DEFAULT_SELL_PROFIT:.0f} profit.{on_hold}")
+            send_telegram_message(f"No custom sell rules. Every stock sells at a {DEFAULT_SELL_PERCENT:.0f}% gain.{on_hold}")
         else:
             lines = [f"{k}: " + (f"profit Rs.{v['value']:.2f}" if v["type"] == "profit" else f"price Rs.{v['value']:.2f}") for k, v in rules.items()]
-            send_telegram_message("Custom sell rules:\n" + "\n".join(lines) + f"\nAll others: Rs.{DEFAULT_SELL_PROFIT:.0f} profit." + on_hold)
+            send_telegram_message("Custom sell rules:\n" + "\n".join(lines) + f"\nAll others: {DEFAULT_SELL_PERCENT:.0f}% gain." + on_hold)
         return
     if cmd == "clearsell" and len(parts) == 2:
         sym = parts[1].upper()
         if rules.pop(sym, None) is not None:
             save_state(state)
-            send_telegram_message(f"Custom sell removed for {sym}. It now sells at Rs.{DEFAULT_SELL_PROFIT:.0f} profit.")
+            send_telegram_message(f"Custom sell removed for {sym}. It now sells at a {DEFAULT_SELL_PERCENT:.0f}% gain.")
         else:
             send_telegram_message(f"No custom sell rule found for {sym}.")
         return
@@ -1178,14 +1179,12 @@ def handle_sell_command(text):
         rules[sym] = {"type": kind, "value": value}
         save_state(state)
         note = ""
-        if kind == "profit" and value <= DEFAULT_SELL_PROFIT:
-            note = f"\nNote: this is not above the default Rs.{DEFAULT_SELL_PROFIT:.0f}."
         what = f"profit reaches Rs.{value:.2f}" if kind == "profit" else f"price reaches Rs.{value:.2f}"
         if sym in (etf_symbols() or ()):
             note += f"\n⚠️ {sym} is an ETF, so it will NOT auto-sell. Use the Sell button or your broker app."
         if sym in held_symbols():
             note += f"\n⚠️ {sym} is on hold, so nothing will auto-sell until you send `unhold {sym}`."
-        send_telegram_message(f"Custom sell saved for {sym}: auto-sell when {what}. Other stocks still sell at Rs.{DEFAULT_SELL_PROFIT:.0f} profit.{note}")
+        send_telegram_message(f"Custom sell saved for {sym}: auto-sell when {what}. Other stocks still sell at a {DEFAULT_SELL_PERCENT:.0f}% gain.{note}")
         return
     send_telegram_message("Use: `setsell SYMBOL 800` (profit), `setsell SYMBOL @4200` (price), `clearsell SYMBOL`, or `sells`.")
 
@@ -1267,7 +1266,7 @@ def check_and_autosell_holdings():
         logger.info("Auto-sell check skipped: broker client is not logged in.")
         return
 
-    logger.info("Scanning current holdings & positions for Rs. 300 profit target...")
+    logger.info(f"Scanning current holdings & positions for the {DEFAULT_SELL_PERCENT:.0f}% gain target...")
     processed_sells = set()
     
     try:
@@ -1284,8 +1283,8 @@ def check_and_autosell_holdings():
             qty = held - sold_today.get(symbol, 0)     # only what is still free to sell
             pnl = holding.get("pnl", 0.0) * qty / held if held > 0 and qty > 0 else 0.0
             
-            if qty > 0 and symbol not in processed_sells and is_company_share(symbol, holding.get("isin", "")) and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, holding.get("last_price", 0.0)):
-                logger.info(f"🤖 Auto-sell trigger (Holding): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
+            if qty > 0 and symbol not in processed_sells and is_company_share(symbol, holding.get("isin", "")) and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, holding.get("last_price", 0.0), qty):
+                logger.info(f"🤖 Auto-sell trigger (Holding): {symbol} has Rs. {pnl:.2f} profit (sell rule met). Placing market sell order...")
                 processed_sells.add(symbol)
                 
                 success, msg, fill = execute_broker_order("sell", symbol, qty)
@@ -1312,8 +1311,8 @@ def check_and_autosell_holdings():
             if pos.get("product", "CNC") != "CNC" or pos.get("exchange", "NSE") != "NSE":
                 continue
             
-            if qty > 0 and symbol not in processed_sells and is_company_share(symbol, pos.get("isin", "")) and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, pos.get("last_price", 0.0)):
-                logger.info(f"🤖 Auto-sell trigger (Position): {symbol} has Rs. {pnl:.2f} profit (>= Rs. 300). Placing market sell order...")
+            if qty > 0 and symbol not in processed_sells and is_company_share(symbol, pos.get("isin", "")) and not autosell_blocked(symbol) and sell_due(get_sell_rule(symbol), pnl, pos.get("last_price", 0.0), qty):
+                logger.info(f"🤖 Auto-sell trigger (Position): {symbol} has Rs. {pnl:.2f} profit (sell rule met). Placing market sell order...")
                 processed_sells.add(symbol)
                 
                 success, msg, fill = execute_broker_order("sell", symbol, qty)
@@ -2001,7 +2000,7 @@ def status_lines():
     state = load_state()
     today = datetime.datetime.now(IST).strftime('%Y-%m-%d')
     sold_today = [s for s, d in state.get("autosell_sent", {}).items() if d == today]
-    lines.append(f"🎯 Auto-sell: Rs.{DEFAULT_SELL_PROFIT:.0f} profit default, {len(state.get('custom_sell', {}))} custom rule(s)")
+    lines.append(f"🎯 Auto-sell: {DEFAULT_SELL_PERCENT:.0f}% gain default, {len(state.get('custom_sell', {}))} custom rule(s)")
     lines.append(f"✋ On hold: {', '.join(held_symbols()) or 'nothing'}")
     lines.append(f"💸 Auto-sells sent today: {len(sold_today)}" + (f" ({', '.join(sold_today)})" if sold_today else ""))
     lines.append(f"📌 Tracked buys: {len(state.get('tracked_positions', {}))}")

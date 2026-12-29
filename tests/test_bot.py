@@ -26,13 +26,16 @@ def check(name, cond):
     print(("PASS " if cond else "FAIL ") + name)
 
 # --- 1. sell_due
-check("default sells at 300", b.sell_due(None, 300, 0))
-check("default holds at 299", not b.sell_due(None, 299.99, 0))
-check("profit rule 800 holds at 500", not b.sell_due({"type": "profit", "value": 800}, 500, 0))
-check("profit rule 800 sells at 800", b.sell_due({"type": "profit", "value": 800}, 800, 0))
-check("price rule sells at/above price", b.sell_due({"type": "price", "value": 100}, 10, 100))
-check("price rule holds below price", not b.sell_due({"type": "price", "value": 100}, 5000, 99.9))
-check("price rule holds when last price missing", not b.sell_due({"type": "price", "value": 100}, 5000, 0))
+check("default sells at exactly 10% gain", b.sell_due(None, 100, 110, 10))        # paid 1000
+check("default holds just under 10%", not b.sell_due(None, 99.9, 109.99, 10))
+check("default holds Rs.300 that is only 1.2%", not b.sell_due(None, 300, 253, 100))  # paid 25000
+check("default holds when price missing", not b.sell_due(None, 0, 0, 10))
+check("default holds when cost cannot be known", not b.sell_due(None, 500, 10, 10))
+check("profit rule 800 holds at 500", not b.sell_due({"type": "profit", "value": 800}, 500, 0, 1))
+check("profit rule 800 sells at 800", b.sell_due({"type": "profit", "value": 800}, 800, 0, 1))
+check("price rule sells at/above price", b.sell_due({"type": "price", "value": 100}, 10, 100, 1))
+check("price rule holds below price", not b.sell_due({"type": "price", "value": 100}, 5000, 99.9, 1))
+check("price rule holds when last price missing", not b.sell_due({"type": "price", "value": 100}, 5000, 0, 1))
 
 # --- 2. Telegram commands
 b.handle_sell_command("setsell TCS 800")
@@ -51,12 +54,12 @@ check("clearsell removes", "INFY" not in b.load_state()["custom_sell"])
 class FakeKite:
     def holdings(self):
         return [
-            {"tradingsymbol": "AAA", "quantity": 10, "pnl": 350.0, "last_price": 50},   # default -> sell
+            {"tradingsymbol": "AAA", "quantity": 10, "pnl": 350.0, "last_price": 135},  # default: paid 1000, up 35% -> sell
             {"tradingsymbol": "TCS", "quantity": 5, "pnl": 500.0, "last_price": 4000},   # custom 800 -> hold
-            {"tradingsymbol": "BBB", "quantity": 5, "pnl": 299.0, "last_price": 50},     # below 300 -> hold
+            {"tradingsymbol": "BBB", "quantity": 100, "pnl": 500.0, "last_price": 105},   # over Rs.300 but only 5% -> hold
         ]
     def positions(self):
-        return {"net": [{"tradingsymbol": "CCC", "quantity": 3, "unrealised": 1000.0, "last_price": 70}]}
+        return {"net": [{"tradingsymbol": "CCC", "quantity": 3, "unrealised": 30.0, "last_price": 110}]}
 class FakeClient:
     logged_in = True
     name = "FakeBroker"
@@ -68,10 +71,10 @@ class FakeClient:
 fc = FakeClient(); b.broker_client = fc
 b.check_and_autosell_holdings()
 sold = {o[0] for o in fc.orders}
-check("default stock sold at 350", "AAA" in sold)
+check("default stock sold at 35% gain", "AAA" in sold)
 check("custom stock NOT sold at 500 (rule 800)", "TCS" not in sold)
-check("299 not sold", "BBB" not in sold)
-check("position sold at 1000", "CCC" in sold)
+check("5% gain (Rs.500) not sold", "BBB" not in sold)
+check("position sold at 10% gain", "CCC" in sold)
 fc.kite.holdings = lambda: [{"tradingsymbol": "TCS", "quantity": 5, "pnl": 850.0, "last_price": 4100}]
 fc.kite.positions = lambda: {"net": []}
 b.check_and_autosell_holdings()
@@ -231,14 +234,14 @@ check("bot token is blanked in logs", "ABC_def" not in rec.msg and "bot<redacted
 def client(holdings=(), net=()):
     c = FakeClient(); c.kite.holdings = lambda: list(holdings); c.kite.positions = lambda: {"net": list(net)}
     b.broker_client = c; return c
-row = {"tradingsymbol": "DUP", "quantity": 5, "pnl": 400.0, "last_price": 10}
+row = {"tradingsymbol": "DUP", "quantity": 5, "pnl": 400.0, "last_price": 200}
 c = client([row]); b.check_and_autosell_holdings(); b.check_and_autosell_holdings()
 check("an accepted auto-sell is not sent twice", len(c.orders) == 1)
 c = client([dict(row, tradingsymbol="REJ")]); tries = []
 c.place_order = lambda *a: tries.append(a) or (False, "no CDSL authorisation")
 b.check_and_autosell_holdings(); b.check_and_autosell_holdings()
 check("a rejected auto-sell is not retried every 10s", len(tries) == 1)
-pos = {"tradingsymbol": "INTRA", "quantity": 5, "unrealised": 900.0, "last_price": 10}
+pos = {"tradingsymbol": "INTRA", "quantity": 5, "unrealised": 900.0, "last_price": 1000}
 c = client(net=[dict(pos, product="MIS", exchange="NSE"), dict(pos, tradingsymbol="FNO", product="NRML", exchange="NFO")])
 b.check_and_autosell_holdings()
 check("intraday and F&O positions are left alone", c.orders == [])
@@ -411,7 +414,7 @@ sent_doc = [kw for n, kw in docs if n == "sendDocument"]
 page = sent_doc[0]["files"]["document"][1].decode("utf-8") if sent_doc else ""
 check("score command also sends the report file", "Bot report" in page and "DUP" in page and "Broker" not in msgs[-1])
 check("score and report place no orders", c.orders == [])
-c = client([{"tradingsymbol": "GONE", "quantity": 5, "pnl": 400.0, "last_price": 10},
+c = client([{"tradingsymbol": "GONE", "quantity": 5, "pnl": 400.0, "last_price": 200},
             {"tradingsymbol": "KEPT", "quantity": 4, "pnl": -20.0, "last_price": 10}],
            net=[{"tradingsymbol": "GONE", "quantity": -5, "product": "CNC", "exchange": "NSE"},
                 {"tradingsymbol": "TODAY", "quantity": 2, "unrealised": 7.0, "last_price": 10}])
@@ -435,7 +438,7 @@ check("weekly score goes once on Friday after 3:45", sum("Weekly Score" in m for
 fresh(); b.sell_rejects.clear()
 held_row = dict(row, tradingsymbol="KEEPME")
 c = client([held_row, dict(row, tradingsymbol="SELLME")],
-           net=[{"tradingsymbol": "POSKEEP", "quantity": 3, "unrealised": 900.0, "last_price": 10}])
+           net=[{"tradingsymbol": "POSKEEP", "quantity": 3, "unrealised": 900.0, "last_price": 1000}])
 typed("hold keepme POSKEEP-EQ")
 check("hold saves the names, tidied", b.load_state()["held"] == ["KEEPME", "POSKEEP"])
 check("hold says which names are not in the account", "not found" not in msgs[-1])
@@ -513,11 +516,11 @@ sold_orders = []
 class EtfBroker:
     name = "mStock"; logged_in = True
     def holdings(self):
-        def row(s, isin): return {"tradingsymbol": s, "isin": isin, "quantity": 10, "pnl": 900.0, "last_price": 100}
+        def row(s, isin): return {"tradingsymbol": s, "isin": isin, "quantity": 10, "pnl": 900.0, "last_price": 200}
         return [row("NIFTYBEES", "INF204KB14I2"), row("SGBX", "IN0020200104"), row("REALCO", "INE000A01001"), row("NOISINETF", "")]
     def positions(self):
         return {"net": [{"tradingsymbol": s, "product": "CNC", "exchange": "NSE", "quantity": 5, "unrealised": 900.0,
-                         "last_price": 100} for s in ("GOLDBEES", "DAYCO")]}
+                         "last_price": 200} for s in ("GOLDBEES", "DAYCO")]}
     def place_order(self, sym, ex, qty, action):
         sold_orders.append(sym); return True, "ok"
 b.broker_client = EtfBroker(); b.etf_symbols = lambda: {"GOLDBEES", "NOISINETF"}

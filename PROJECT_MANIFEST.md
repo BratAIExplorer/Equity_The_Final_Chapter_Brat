@@ -119,18 +119,18 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 *   **Price at click time**: the order is a market order, so it fills at the live price when you press Buy, not the alert price (Zerodha only: `market_protection=1.0` caps slippage at 1%; mStock has no such field, so there is **no slippage cap on mStock**). The quantity is fixed when the alert is sent (₹25,000 / alert price) unless you change it with the quantity buttons; it is not recomputed at click time. Targets and Stop Loss also stay as at alert time.
 *   After successful execution, the button block on the Telegram message is edited to show `[Executed: BUY/SELL {Qty} Qty]`.
 
-### Automated Target Profit Sell (₹300 Target)
+### Automated Target Profit Sell (10% gain; was ₹300 until 2026-12-29, new rule built but NOT yet deployed)
 *   **Active Holdings & Positions Scanning**: During every 5-minute scan cycle, the bot scans active **Holdings** (multi-day trades) and **Positions** (same-day open trades) directly from your broker account.
 *   **mStock data quirks (handled in `mstock_client.py`)**: the API's own `pnl` fields come back as 0, so profit is worked out as `(last_price - average_price) x quantity` (and is 0 if either price is missing). Holdings name companies in full ("BANK OF MAHARASHTRA"), so each holding is turned into its NSE ticker through the script master (`instruments/scriptmaster`, matched on `instrument_token`); a holding that cannot be matched is skipped and logged, never guessed. Positions with a blank product are read as CNC.
 *   **Check frequency**: a separate thread checks every **10 seconds** during market hours (not once per 5-minute scan).
-*   **Auto-Sell Trigger (default)**: If the unrealized P&L of any trade in either holdings or positions touches or exceeds **₹300**, the bot immediately places a market sell order for the full quantity to lock in the profit. This applies to ALL holdings/positions in the broker account, not only trades the bot placed. **Decision (owner, 2026-12-16): keep it this way** - sell at the default profit whether bought via the bot or manually.
-*   **Custom sell per stock (added 2026-12-16)**: send these in the Telegram chat. A stock with a custom rule is NOT sold at ₹300; it follows its own rule. All other stocks keep the ₹300 default.
+*   **Auto-Sell Trigger (default)**: If the unrealized P&L of any trade in either holdings or positions reaches **10% of what was paid** for those shares, the bot immediately places a market sell order for the full quantity to lock in the profit. This applies to ALL holdings/positions in the broker account, not only trades the bot placed. **Decision (owner, 2026-12-16): keep it this way** - sell at the default profit whether bought via the bot or manually.
+*   **Custom sell per stock (added 2026-12-16)**: send these in the Telegram chat. A stock with a custom rule does not use the default; it follows its own rule. All other stocks use the 10% default.
     *   `setsell SYMBOL 800` : sell when profit reaches ₹800
     *   `setsell SYMBOL @4200` : sell when price reaches ₹4,200
     *   `clearsell SYMBOL` : remove the rule · `sells` : list all rules
     *   Rules are saved in `macd_bot_state.json` (`custom_sell`) and removed automatically after any successful sell of that symbol.
 *   **Telegram Notification**: Sends an automated alert directly to Telegram when a profit target is met and successfully sold.
-*   **Manual Override**: You can still manually click `Sell` on the Telegram crossover message at any time before the ₹300 target is met.
+*   **Manual Override**: You can still manually click `Sell` on the Telegram crossover message at any time before the 10% target is met.
 
 ### Target / Stop-Loss Alerts (alert only)
 *   For positions bought through the Buy button, the bot sends a Telegram alert with a Sell button when price reaches Stop Loss, Target 1 or Final Target. It does **not** sell by itself on these. (Documented 2026-12-16.)
@@ -141,6 +141,29 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
     *   **Booked Profits**: List of all buys and sells executed today by the bot, along with individual P&L, total realized daily P&L, and **Cumulative Realized P&L (Till Date)** tracked in the state.
     *   **New Entries**: List of all new positions entered today (quantities + invested amounts).
     *   **Portfolio Snapshot**: Real-time snapshot of active Holdings and Positions (quantities, CMP, and current unrealized P&L), including **Total Portfolio Value** and **Total Unrealized MTM P&L**.
+
+---
+
+## 9. Session record 2026-12-29: alert upgrades, research, next steps
+
+**Built and deployed (commit 8ba065e)**
+*   Signal, stop-loss and target alerts show the NSE industry (from the saved Nifty 500 list).
+*   About 5 minutes after a daily signal alert (at the next scan) a follow-up shows: still crossed or not, MACD yesterday / at alert / now, gap over the signal line, RSI(14). Information only.
+
+**Checked**: all 5 test files passed; code review found no blockers; after deploy the bot was online, session restored, scans completing. A TEST follow-up for NUVAMA reached Telegram. A TEST for PHOENIXLTD also arrived. The first real alert after the deploy (AEGISVOPAK, 14:38 IST) left the follow-up queue with no send error; the owner confirmed it arrived.
+
+**Known issue (found in the live test)**: if Yahoo rate-limits the price history, the follow-up cannot be worked out and is dropped, with only a log line. Scans and orders are not affected. **Fixed and deployed (d16ff32)**: `macd_rsi` returns None under 200 days of history, so the message says "Could not get fresh data".
+
+**Research (NSE daily data since 2015, today's Nifty 500 so survivorship bias; not intraday)**
+*   MACD cross showed no reliable edge over buying uptrend days or just holding the stocks.
+*   RSI below 55, 60, 65 or 70 did not improve results overall. "MACD climbing" is automatically true on the cross day.
+*   Rs.300 auto-sell: about 98% wins with no stop but average near zero; negative with a 5% or 10% stop.
+
+**Target test (same day, not independently reviewed)**: with no stop, a 10% target made about 16%/yr, Rs.300 about 0.6%, holding about 21%. See `research/us_backtest/RESULTS_TARGET.md`. Owner chose 10%; code and tests changed the same day, live server still on Rs.300 until deployed. Before deploy: any holding already up 10% but under Rs.300 will sell at the first check (`hold` what you want kept). Zerodha only (not used now, unverified): T1 shares could make the cost look too small and sell early; fix before ever switching broker.
+
+**Possible features (none tested to improve returns)**: second check near 3:10 pm; % to target and stop and reward after fees; same-industry holdings count; Nifty above/below 200-day average; fix lost stop-loss alert (marked sent even if Telegram fails); compare holdings before stop/target alerts; warn when auto-sell stops working.
+
+**Recommended order**: 1) done; 2) deploy the 10% auto-sell rule (stop-loss rule still open); 3) fix the lost stop-loss alert; 4) add % to target and stop; 5) review a week of follow-ups before adding more.
 
 ---
 
@@ -166,5 +189,5 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 *   **Static IP**: brokers may require the server's IP to be whitelisted before the API can place orders (Zerodha Kite: developer profile, IP whitelist). For mStock this is **unconfirmed**.
 *   **mStock not yet proven live (2026-12-20)**: built from the docs and tested against a pretend API only. Unverified: whether orders want `INFY-EQ` or `INFY` (change `MSTOCK_SYMBOL_SUFFIX`), what `used_quantity` means on a holding, and whether pledged shares can be sold. Do the first real order small.
 *   **Read-only live check (added 2026-12-21)**: `python mstock_check.py` on the server logs in, reads holdings, positions and the fund summary, and says PASS / FAIL / MISSING for each field the bot relies on. It places no orders and prints no secrets. Run it before the first real order and after any mStock change. Another project (FinFlow) fetches holdings from the *Type B* API with different field names, so Type A holdings are the first thing this check should confirm.
-*   **WARNING: auto-sell touches EVERY holding in the account.** Before using an mStock account with this bot, confirm it is the account meant for it. Long-term holdings, or holdings that belong to someone else, would be sold automatically at the first Rs.300 of profit. If the account holds anything that must not be sold, change the auto-sell rule first (it is a small change: limit it to stocks bought through the bot).
+*   **WARNING: auto-sell touches EVERY holding in the account.** Before using an mStock account with this bot, confirm it is the account meant for it. Long-term holdings, or holdings that belong to someone else, would be sold automatically once they are up 10%. If the account holds anything that must not be sold, change the auto-sell rule first (it is a small change: limit it to stocks bought through the bot).
 *   **Other known gaps**: only the plain NSE series tags (`-EQ`, `-BE`, `-XT`, `-RR`, `-BL`, `-BZ`) are stripped from symbols, and a sell always goes out as `<ticker><suffix>`, so a position held in a non-EQ series may be refused. Right after midnight the 10-second auto-sell loop logs an auth error until the first scan of the day logs in again. A stray number sent while logged in is ignored, not treated as a code.
