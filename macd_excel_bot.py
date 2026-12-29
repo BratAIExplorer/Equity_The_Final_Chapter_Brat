@@ -538,6 +538,8 @@ def macd_rsi(close_series, ltp):
     c[pd.Timestamp(datetime.datetime.now(IST).date())] = ltp
     c = c.dropna()
     c = c[~c.index.duplicated(keep='last')].sort_index()
+    if len(c) < 200:      # Yahoo refused the history (rate limit): no honest numbers
+        return None
     macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
     signal = macd.ewm(span=9, adjust=False).mean()
     move = c.diff()
@@ -564,6 +566,9 @@ def recheck_text(symbol, then, now):
 def queue_recheck(symbol, close_series, ltp):
     try:
         values = macd_rsi(close_series, ltp)
+        if values is None:
+            logger.warning(f"No follow-up for {symbol}: not enough price history.")
+            return
         with STATE_LOCK:
             state = load_state()
             state.setdefault("recheck", {})[symbol] = dict(values, at=datetime.datetime.now(IST).isoformat())

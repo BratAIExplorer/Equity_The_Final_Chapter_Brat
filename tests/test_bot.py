@@ -600,6 +600,8 @@ check("Telegram down: kept for next scan", "TCS" in b.load_state()["recheck"])
 b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text) or True
 queued(86400 * 2); b.send_rechecks({"TCS": 401.0}, {"TCS": rising})
 check("old entry dropped silently", not msgs and not b.load_state()["recheck"])
+queued(300); b.send_rechecks({"TCS": 401.0}, {"TCS": rising * float("nan")})
+check("empty history: says so instead of crashing", len(msgs) == 1 and "Could not get fresh data" in msgs[0])
 b.send_telegram_message = _tg
 
 print("\nALL PASS" if ok else "\nSOME FAILED")
