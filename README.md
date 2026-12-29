@@ -141,6 +141,8 @@ not check the broker login or the auto-sell thread.
 - With Zerodha there is no order check: "Sell order sent" does not mean filled.
 - Auto-sell ignores intraday, F&O and BSE positions.
 - An alert Telegram refuses is sent again on the next scan.
+- Signal, stop-loss and target alerts show the company's NSE industry (from the saved Nifty 500 list; left out if the stock is not in it).
+- About 5 minutes after a daily signal alert (at the next scan), a follow-up shows whether MACD is still above its signal line, whether it rose or fell, and RSI(14). Information only; it never buys or sells. No follow-up for alerts sent in the last minutes before the close.
 
 ## Known gaps (fix or accept before using real money)
 

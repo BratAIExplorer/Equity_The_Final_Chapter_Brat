@@ -569,5 +569,38 @@ check("/unhold by name", b.load_state()["held"] == [])
 typed("/holds")
 check("/holds works", "On hold" in msgs[-1])
 
+# --- industry line in alerts
+with open(b.CACHE_FILE, "w", encoding="utf-8") as f:
+    f.write("Company Name,Industry,Symbol,Series,ISIN Code\nLaurus Labs Ltd.,Healthcare,LAURUSLABS,EQ,i\n")
+check("alert shows the industry", b.industry_line("LAURUSLABS") == "● *Industry*: Healthcare\n")
+check("unknown stock: no industry line", b.industry_line("NOPE") == "")
+
+# --- 5-minute follow-up
+days = b.pd.date_range(end=b.datetime.datetime.now(b.IST).date() - b.datetime.timedelta(days=1), periods=260)
+rising = b.pd.Series([100 + i for i in range(260)], index=days, dtype=float)
+v = b.macd_rsi(rising, 400.0)
+check("all-up series: RSI 100 and MACD above signal", round(v["rsi"]) == 100 and v["macd"] > v["signal"])
+_tg = b.send_telegram_message
+def queued(age):
+    b.queue_recheck("TCS", rising, 400.0)
+    s = b.load_state(); s["recheck"]["TCS"]["at"] = (b.datetime.datetime.now(b.IST) - b.datetime.timedelta(seconds=age)).isoformat(); b.save_state(s)
+    msgs.clear()
+b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text) or True
+queued(10); b.send_rechecks({"TCS": 401.0}, {"TCS": rising})
+check("too soon: nothing sent, still queued", not msgs and "TCS" in b.load_state()["recheck"])
+queued(300); b.send_rechecks({"TCS": 401.0}, {"TCS": rising})
+check("after 5 minutes: one follow-up, then forgotten", len(msgs) == 1 and "Still crossed" in msgs[0] and "rising" in msgs[0] and not b.load_state()["recheck"])
+queued(300); b.send_rechecks({"TCS": 50.0}, {"TCS": rising})
+check("price collapses: says crossed back", "Crossed back" in msgs[0])
+queued(300); b.send_rechecks({}, {})
+check("no data: says so", "Could not get fresh data" in msgs[0])
+queued(300); b.send_telegram_message = lambda text, reply_markup=None: False
+b.send_rechecks({"TCS": 401.0}, {"TCS": rising})
+check("Telegram down: kept for next scan", "TCS" in b.load_state()["recheck"])
+b.send_telegram_message = lambda text, reply_markup=None: msgs.append(text) or True
+queued(86400 * 2); b.send_rechecks({"TCS": 401.0}, {"TCS": rising})
+check("old entry dropped silently", not msgs and not b.load_state()["recheck"])
+b.send_telegram_message = _tg
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

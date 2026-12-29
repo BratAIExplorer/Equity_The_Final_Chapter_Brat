@@ -194,6 +194,16 @@ def get_nifty500_symbols():
         "EICHERMOT", "DIVISLAB", "BAJAJ-AUTO", "INDUSINDBK", "BPCL", "UPL", "HEROMOTOCO", "DABUR", "PIDILITIND", "GODREJCP"
     ]
 
+def industry_line(symbol):
+    """'● *Industry*: ...' from the saved Nifty 500 list; empty if the stock is not in it."""
+    try:
+        df = pd.read_csv(CACHE_FILE)
+        name = df.loc[df["Symbol"] == symbol, "Industry"].dropna()
+        return f"● *Industry*: {name.iloc[0]}\n" if len(name) else ""
+    except Exception as e:      # an alert must still go out without it
+        logger.debug(f"No industry for {symbol}: {e}")
+        return ""
+
 # Fetch Live LTP (CMP) using Yahoo Finance Chart API (Single Ticker)
 def fetch_live_ltp(symbol):
     """
@@ -518,6 +528,68 @@ def analyze_stock(symbol, close_series, ltp, timeframe="daily"):
         }
     }
 
+# --- Follow-up: about 5 minutes after a signal alert, report MACD and RSI again. Information only.
+RECHECK_AFTER_SECONDS = 240     # the next scan starts 300s after the last one ends
+
+def macd_rsi(close_series, ltp):
+    """MACD, signal line, RSI(14) with today's candle at the live price, plus yesterday's MACD."""
+    c = close_series.copy()
+    c.index = pd.to_datetime(c.index).tz_localize(None)
+    c[pd.Timestamp(datetime.datetime.now(IST).date())] = ltp
+    c = c.dropna()
+    c = c[~c.index.duplicated(keep='last')].sort_index()
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    signal = macd.ewm(span=9, adjust=False).mean()
+    move = c.diff()
+    up = move.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]     # Wilder, as TradingView
+    down = (-move).clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
+    return {"macd": float(macd.iloc[-1]), "signal": float(signal.iloc[-1]), "prev_macd": float(macd.iloc[-2]),
+            "rsi": float(100 * up / (up + down)) if up + down else 50.0}
+
+def recheck_text(symbol, then, now):
+    if now is None:
+        return f"🔁 *5-minute check: {symbol}*\n\nCould not get fresh data. Check the chart yourself."
+    gap, old_gap = now["macd"] - now["signal"], then["macd"] - then["signal"]
+    cross = "✅ Still crossed" if gap > 0 else "❌ Crossed back: MACD is now below its signal line"
+    move = "rising" if now["macd"] > then["macd"] else "falling" if now["macd"] < then["macd"] else "flat"
+    return (
+        f"🔁 *5-minute check: {symbol}*\n\n"
+        f"● *Cross*: {cross}\n"
+        f"● *MACD*: {now['prev_macd']:.2f} yesterday, {then['macd']:.2f} at alert, {now['macd']:.2f} now ({move})\n"
+        f"● *Gap over signal*: {old_gap:+.2f} at alert, {gap:+.2f} now\n"
+        f"● *RSI*: {then['rsi']:.1f} at alert, {now['rsi']:.1f} now\n\n"
+        f"For information only. The day's candle is not closed, so this can still change."
+    )
+
+def queue_recheck(symbol, close_series, ltp):
+    try:
+        values = macd_rsi(close_series, ltp)
+        with STATE_LOCK:
+            state = load_state()
+            state.setdefault("recheck", {})[symbol] = dict(values, at=datetime.datetime.now(IST).isoformat())
+            save_state(state)
+    except Exception as e:      # the follow-up must never stop a scan
+        logger.error(f"Could not queue follow-up for {symbol}: {e}")
+
+def send_rechecks(live_prices, historical_data):
+    now = datetime.datetime.now(IST)
+    for symbol, then in list(load_state().get("recheck", {}).items()):
+        try:
+            at = datetime.datetime.fromisoformat(then["at"])
+            if at.date() == now.date():
+                if (now - at).total_seconds() < RECHECK_AFTER_SECONDS:
+                    continue
+                series, ltp = historical_data.get(symbol), live_prices.get(symbol)
+                fresh = macd_rsi(series, ltp) if series is not None and ltp else None
+                if not send_telegram_message(recheck_text(symbol, then, fresh)):
+                    continue    # try again next scan
+        except Exception as e:
+            logger.error(f"Follow-up failed for {symbol}: {e}")
+        with STATE_LOCK:        # sent, out of date, or broken: forget it
+            state = load_state()
+            state.get("recheck", {}).pop(symbol, None)
+            save_state(state)
+
 # Update Excel Workbook
 def update_excel_sheets(active_list, new_crossovers):
     """
@@ -691,6 +763,7 @@ def check_tracked_positions(state, live_prices):
             msg = (
                 f"⚠️ *Stop Loss Hit Alert!*\n\n"
                 f"● *Stock*: **{sym}**\n"
+                f"{industry_line(sym)}"
                 f"● *Current Price*: {format_rs(ltp)}\n"
                 f"● *Stop Loss Level*: {format_rs(sl)}\n"
                 f"● *Quantity*: {qty}\n\n"
@@ -710,6 +783,7 @@ def check_tracked_positions(state, live_prices):
             msg = (
                 f"🎯 *Target 1 Met Alert!*\n\n"
                 f"● *Stock*: **{sym}**\n"
+                f"{industry_line(sym)}"
                 f"● *Current Price*: {format_rs(ltp)}\n"
                 f"● *Target 1 Level*: {format_rs(t1)}\n"
                 f"● *Quantity*: {qty}\n\n"
@@ -729,6 +803,7 @@ def check_tracked_positions(state, live_prices):
             msg = (
                 f"🎯 *Final Target Met Alert!*\n\n"
                 f"● *Stock*: **{sym}**\n"
+                f"{industry_line(sym)}"
                 f"● *Current Price*: {format_rs(ltp)}\n"
                 f"● *Final Target Level*: {format_rs(t2)}\n"
                 f"● *Quantity*: {qty}\n\n"
@@ -1282,9 +1357,11 @@ def run_scan_cycle(state):
     # 4. Fetch historical weekly series in chunks
     historical_weekly_data = download_historical_weekly_data(valid_symbols) if ENABLE_WEEKLY_SCAN else {}
     
+    send_rechecks(live_prices, historical_data)     # before this scan queues new ones
+
     active_list = []
     new_crossovers = []
-    
+
     # Migrate alerted_crossovers in state if needed
     alerted_crossovers = state.setdefault("alerted_crossovers", {})
     if alerted_crossovers and not any(k in alerted_crossovers for k in ["Daily", "Weekly"]):
@@ -1389,6 +1466,7 @@ def run_scan_cycle(state):
         msg = (
             f"📢 *New {tf} Bullish Signal Detected!*\n\n"
             f"● *Stock*: **{item['Symbol']}**\n"
+            f"{industry_line(item['Symbol'])}"
             f"● *CMP*: {format_rs(item['CMP'])}\n"
             f"● *Crossover Date*: `{item['Crossover Date']}` ({item['Days Since Crossover']} {period_unit} ago)\n"
             f"● *Quantity to Buy*: **{item['Quantity']}** (Capital: ₹25,000)\n"
@@ -1420,6 +1498,8 @@ def run_scan_cycle(state):
             unsent.append((tf, item["Symbol"]))
         else:
             diary("SIGNAL", item["Symbol"], item["Quantity"], price=item["CMP"])
+            if tf == "Daily":
+                queue_recheck(item["Symbol"], historical_data.get(item["Symbol"]), live_prices.get(item["Symbol"]))
         time.sleep(1.0) # small sleep to avoid telegram rate limits
 
     with STATE_LOCK:
