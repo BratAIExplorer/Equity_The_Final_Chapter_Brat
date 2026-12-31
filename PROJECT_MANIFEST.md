@@ -12,6 +12,7 @@ This document stores the exact conditions, mathematical parameters, and operatio
 *   **State Tracker**: `macd_bot_state.json`
 *   **One-off Scanner**: `run_one_off_scan.py`
 *   **Test Alert**: `send_test_alert.py` sends one sample alert (fake stock TESTSTOCK, so no real order is possible) to Telegram; `--print` shows it without sending. Needs only the two Telegram values in `.env`.
+*   **Company Health Colours**: `fundamentals.py` (added 2026-12-31, not yet deployed). Saves its numbers in `fundamentals_cache.json` (not in git).
 
 ---
 
@@ -35,6 +36,8 @@ This document stores the exact conditions, mathematical parameters, and operatio
 *   **Recency Filter**: Post stocks whose bullish crossover is **day 0 (today) or day 1 (previous trading day)**, counting only from launch: crosses dated before `SIGNALS_FROM_DATE = 2026-12-16` are never posted. A crossover already alerted is not alerted again. (`MAX_DAYS_SINCE_CROSS = 1` in `macd_excel_bot.py`.)
 *   **Bearish Drop**: If MACD crosses back below the Signal Line (bearish), the stock is dropped from the active list immediately, regardless of how recent the crossover was.
 *   **Primary Trend Filter**: Only trigger crossovers if the stock is in a primary uptrend (CMP > 200 EMA AND 50 EMA > 200 EMA). Downtrend stocks are completely filtered out.
+
+*   **MACD colour (2026-12-31, built, NOT yet deployed)**: text only, in the signal alert and the 5-minute check. Gap = MACD minus Signal Line, as a % of the price. 🔴 gap is zero or below · 🟠 crossed, gap under 0.10% · 🟢 gap 0.10% or more (`MACD_GREEN_GAP_PERCENT = 0.10` in `macd_excel_bot.py`). Green means the cross is more likely to last, **not** that the trade makes money. Amber crosses still send an alert. Buy, sell and auto-sell rules are unchanged.
 
 ### Intraday LTP Integration (Date Alignment)
 To accurately detect crossovers intraday:
@@ -85,7 +88,19 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 *   The alert title is `📢 New Daily Bullish Signal Detected!_Brat`. Every Telegram message from the bot and the watchman carries `_Brat` at the end of its title line (`tag_title`; the `_` must be escaped in Markdown messages or Telegram rejects them).
 *   Crossover dates and relative lookbacks are customized (e.g. "X days ago" for Daily, "X weeks ago" for Weekly).
 *   Crossover date is stored in `macd_bot_state.json` as a memory filter.
-*   The trigger text details the Symbol, CMP, Crossover Date, Qty, Invested, Target 1 & Final Target (with profits), Stop Loss (with risk), and a clear buying advice string.
+*   The trigger text details the Symbol, CMP, MACD colour and Fundamentals (both 2026-12-31, not yet deployed), Crossover Date, Qty, Invested, Target 1 & Final Target (with profits), Stop Loss (with risk), and a clear buying advice string.
+*   **Fundamentals block (2026-12-31, built, NOT yet deployed)**: information only; it never buys, sells or stops an alert. Yearly figures from Yahoo; accounts older than about 18 months are not shown. Cut-offs are judgement, not tested on returns.
+    *   Sales growth: 🟢 15% or more · 🟠 5% to under 15% · 🔴 under 5%
+    *   Profit growth: 🟢 15% or more · 🟠 0% to under 15%, or no profit last year but no loss now · 🔴 profit fell, or a loss
+    *   ROE: 🟢 15% or more · 🟠 8% to under 15% · 🔴 under 8%, or the company owes more than it owns (debt/equity is then left out)
+    *   Debt/equity: 🟢 under 0.5 · 🟠 0.5 to 1.5 · 🔴 over 1.5
+    *   Interest cover: 🟢 over 4x · 🟠 2x to 4x · 🔴 under 2x
+    *   Overall, checked in this order: ⚪ n/a if fewer than 3 checks have a number; 🔴 Weak if 2 or more reds; 🟢 Strong if no red and at least 4 greens (financial companies: all 3); otherwise 🟠 Mixed.
+    *   Companies in NSE's "Financial Services" industry skip debt/equity and interest cover. A missing number shows ⚪ n/a.
+    *   Fetched in the background, so the alert never waits. If not ready, the alert shows ⚪ and the 5-minute check shows them if they have arrived. Kept for 7 days.
+    *   The link opens Screener, which first shows standalone figures (tap **View Consolidated**). Its numbers may differ from Yahoo's.
+    *   **Not verified live**: Yahoo fundamentals on the server. Check with `.venv/bin/python fundamentals.py CLEANMAX INFY` (read-only).
+*   **Link previews (2026-12-31, not yet deployed)**: switched off in the bot's Telegram messages.
 
 ---
 
