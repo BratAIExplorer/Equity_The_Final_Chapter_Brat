@@ -25,6 +25,7 @@ nse_etf_list.csv
 nse_equity_list.csv
 heartbeat.txt
 trade_diary.csv
+fundamentals_cache.json
 *.tmp
 
 # The template is safe to publish (blank values only)

@@ -34,6 +34,7 @@ item = {
     "Symbol": SYMBOL,
     "Timeframe": "Daily",
     "CMP": CMP,
+    "MACD Gap": 0.03,          # weak cross, so the sample shows amber
     "Crossover Date": "2026-01-01",
     "Days Since Crossover": 0,
     "Quantity": qty,
@@ -49,6 +50,9 @@ item = {
     "Risk Amount": (CMP - STOP_LOSS) * qty,
 }
 
+NUMBERS = {"year_end": "Mar 2026", "sales_growth": 20.0, "profit_growth": 8.0, "loss": False, "was_loss": False,
+           "roe": 16.0, "debt_equity": 0.4, "negative_equity": False, "interest_cover": 1.5}   # made up
+
 fr = bot.format_rs
 tf = item["Timeframe"]
 msg = (
@@ -56,6 +60,7 @@ msg = (
     f"📢 *New {tf} Bullish Signal Detected!*\n\n"
     f"● *Stock*: **{item['Symbol']}**\n"
     f"● *CMP*: {fr(item['CMP'])}\n"
+    f"● *MACD*: {bot.macd_tick(item['MACD Gap'], item['CMP'])}\n"
     f"● *Crossover Date*: `{item['Crossover Date']}` ({item['Days Since Crossover']} days ago)\n"
     f"● *Quantity to Buy*: **{item['Quantity']}** (Capital: ₹25,000)\n"
     f"● *Invested Amount*: {fr(item['Invested Amount'])}\n\n"
@@ -65,6 +70,7 @@ msg = (
     f"  ↳ Expected Profit: {fr(item['Profit Final'])}\n"
     f"🛑 *Stop Loss*: **{fr(item['Stop Loss Price'])}** ({item['Stop Loss EMA']})\n"
     f"  ↳ Risk Amount: {fr(item['Risk Amount'])}\n\n"
+    f"{bot.fundamentals.block(SYMBOL, NUMBERS)}\n"
     f"💡 *Action*: If you buy it now at CMP of {fr(item['CMP'])}, these number of quantities ({item['Quantity']}), "
     f"the expected profit is {fr(item['Profit T1'])} (Target 1) or {fr(item['Profit Final'])} (Final Target) "
     f"with a stop loss of {fr(item['Stop Loss Price'])} basis the above conditions.\n\n"

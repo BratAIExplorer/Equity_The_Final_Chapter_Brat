@@ -19,6 +19,7 @@ import threading
 from broker import make_broker
 import market_calendar
 import trade_diary
+import fundamentals
 
 # Global Broker variables
 broker_client = None
@@ -75,6 +76,9 @@ ENABLE_WEEKLY_SCAN = False
 # Default auto-sell: sell when a holding/position is up this much.
 DEFAULT_SELL_PERCENT = 10.0    # default auto-sell: gain on what was paid for the shares
 
+# Alert colour only (never a buy/sell rule): green when MACD is above its signal line by this % of the price.
+MACD_GREEN_GAP_PERCENT = 0.10
+
 # Load environment variables
 load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -107,7 +111,8 @@ def send_telegram_message(text, reply_markup=None):
     payload = {
         "chat_id": TELEGRAM_ADMIN_ID,
         "text": tag_title(text),
-        "parse_mode": "Markdown"
+        "parse_mode": "Markdown",
+        "disable_web_page_preview": True
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
@@ -203,6 +208,14 @@ def industry_line(symbol):
     except Exception as e:      # an alert must still go out without it
         logger.debug(f"No industry for {symbol}: {e}")
         return ""
+
+def macd_tick(gap, price, crossed="Crossed over"):
+    """Red / amber / green words for the MACD cross. gap = MACD minus its signal line."""
+    if gap <= 0:
+        return "🔴 Crossed back: MACD is now below its signal line"
+    percent = gap / price * 100
+    colour, strength = ("🟢", "strong") if percent >= MACD_GREEN_GAP_PERCENT else ("🟠", "weak")
+    return f"{colour} {crossed}, {strength} (gap is {percent:.3f}% of price, green needs {MACD_GREEN_GAP_PERCENT:.2f}%)"
 
 # Fetch Live LTP (CMP) using Yahoo Finance Chart API (Single Ticker)
 def fetch_live_ltp(symbol):
@@ -512,6 +525,7 @@ def analyze_stock(symbol, close_series, ltp, timeframe="daily"):
             "Timeframe": "Daily" if timeframe == "daily" else "Weekly",
             "Symbol": symbol,
             "CMP": round(ltp, 2),
+            "MACD Gap": macd_vals[-1] - sig_vals[-1],
             "Crossover Date": crossover_date,
             "Days Since Crossover": days_since,
             "Quantity": qty,
@@ -545,14 +559,14 @@ def macd_rsi(close_series, ltp):
     move = c.diff()
     up = move.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]     # Wilder, as TradingView
     down = (-move).clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
-    return {"macd": float(macd.iloc[-1]), "signal": float(signal.iloc[-1]), "prev_macd": float(macd.iloc[-2]),
+    return {"price": float(ltp), "macd": float(macd.iloc[-1]), "signal": float(signal.iloc[-1]), "prev_macd": float(macd.iloc[-2]),
             "rsi": float(100 * up / (up + down)) if up + down else 50.0}
 
 def recheck_text(symbol, then, now):
     if now is None:
         return f"🔁 *5-minute check: {symbol}*\n\nCould not get fresh data. Check the chart yourself."
     gap, old_gap = now["macd"] - now["signal"], then["macd"] - then["signal"]
-    cross = "✅ Still crossed" if gap > 0 else "❌ Crossed back: MACD is now below its signal line"
+    cross = macd_tick(gap, now["price"], "Still crossed")
     move = "rising" if now["macd"] > then["macd"] else "falling" if now["macd"] < then["macd"] else "flat"
     return (
         f"🔁 *5-minute check: {symbol}*\n\n"
@@ -563,7 +577,10 @@ def recheck_text(symbol, then, now):
         f"For information only. The day's candle is not closed, so this can still change."
     )
 
-def queue_recheck(symbol, close_series, ltp):
+def fundamentals_block(symbol, numbers):
+    return fundamentals.block(symbol, numbers, lender="Financial Services" in industry_line(symbol))
+
+def queue_recheck(symbol, close_series, ltp, show_fundamentals=False):
     try:
         values = macd_rsi(close_series, ltp)
         if values is None:
@@ -571,7 +588,8 @@ def queue_recheck(symbol, close_series, ltp):
             return
         with STATE_LOCK:
             state = load_state()
-            state.setdefault("recheck", {})[symbol] = dict(values, at=datetime.datetime.now(IST).isoformat())
+            state.setdefault("recheck", {})[symbol] = dict(values, at=datetime.datetime.now(IST).isoformat(),
+                                                             show_fundamentals=show_fundamentals)
             save_state(state)
     except Exception as e:      # the follow-up must never stop a scan
         logger.error(f"Could not queue follow-up for {symbol}: {e}")
@@ -586,7 +604,10 @@ def send_rechecks(live_prices, historical_data):
                     continue
                 series, ltp = historical_data.get(symbol), live_prices.get(symbol)
                 fresh = macd_rsi(series, ltp) if series is not None and ltp else None
-                if not send_telegram_message(recheck_text(symbol, then, fresh)):
+                text = recheck_text(symbol, then, fresh)
+                if then.get("show_fundamentals"):       # they were not ready when the alert went out
+                    text += "\n\n" + fundamentals_block(symbol, fundamentals.cached(symbol))
+                if not send_telegram_message(text):
                     continue    # try again next scan
         except Exception as e:
             logger.error(f"Follow-up failed for {symbol}: {e}")
@@ -1412,6 +1433,7 @@ def run_scan_cycle(state):
                     # New fresh crossover!
                     new_crossovers.append(data)
                     alerted_daily[sym] = crossover_date
+                    fundamentals.prefetch(sym)      # in the background; the alert does not wait for it
                     
         except Exception as e:
             logger.error(f"Error analyzing daily symbol {sym}: {e}")
@@ -1467,11 +1489,13 @@ def run_scan_cycle(state):
     for item in new_crossovers:
         tf = item["Timeframe"]
         period_unit = "days" if tf == "Daily" else "weeks"
+        numbers = fundamentals.cached(item["Symbol"])
         msg = (
             f"📢 *New {tf} Bullish Signal Detected!*\n\n"
             f"● *Stock*: **{item['Symbol']}**\n"
             f"{industry_line(item['Symbol'])}"
             f"● *CMP*: {format_rs(item['CMP'])}\n"
+            f"● *MACD*: {macd_tick(item['MACD Gap'], item['CMP'])}\n"
             f"● *Crossover Date*: `{item['Crossover Date']}` ({item['Days Since Crossover']} {period_unit} ago)\n"
             f"● *Quantity to Buy*: **{item['Quantity']}** (Capital: ₹25,000)\n"
             f"● *Invested Amount*: {format_rs(item['Invested Amount'])}\n\n"
@@ -1481,6 +1505,7 @@ def run_scan_cycle(state):
             f"  ↳ Expected Profit: {format_rs(item['Profit Final'])}\n"
             f"🛑 *Stop Loss*: **{format_rs(item['Stop Loss Price'])}** ({item['Stop Loss EMA']})\n"
             f"  ↳ Risk Amount: {format_rs(item['Risk Amount'])}\n\n"
+            f"{fundamentals_block(item['Symbol'], numbers)}\n"
             f"💡 *Action*: If you buy it now at CMP of {format_rs(item['CMP'])}, these number of quantities ({item['Quantity']}), "
             f"the expected profit is {format_rs(item['Profit T1'])} (Target 1) or {format_rs(item['Profit Final'])} (Final Target) "
             f"with a stop loss of {format_rs(item['Stop Loss Price'])} basis the above conditions."
@@ -1503,7 +1528,8 @@ def run_scan_cycle(state):
         else:
             diary("SIGNAL", item["Symbol"], item["Quantity"], price=item["CMP"])
             if tf == "Daily":
-                queue_recheck(item["Symbol"], historical_data.get(item["Symbol"]), live_prices.get(item["Symbol"]))
+                queue_recheck(item["Symbol"], historical_data.get(item["Symbol"]), live_prices.get(item["Symbol"]),
+                              show_fundamentals=numbers is None)
         time.sleep(1.0) # small sleep to avoid telegram rate limits
 
     with STATE_LOCK:
