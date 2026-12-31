@@ -40,14 +40,16 @@ def _num(table, row, col):
 def work_out(income, balance, today=None):
     """The five numbers from the yearly income statement and balance sheet; None if there is nothing usable."""
     today = today or datetime.date.today()
-    years = sorted((c for c in income.columns if _num(income, "TotalRevenue", c) is not None
+    # Yahoo often has no "TotalRevenue" row for NSE companies, only "OperatingRevenue".
+    revenue = "TotalRevenue" if "TotalRevenue" in income.index else "OperatingRevenue"
+    years = sorted((c for c in income.columns if _num(income, revenue, c) is not None
                     and _num(income, "NetIncome", c) is not None), reverse=True)
     if not years or (today - years[0].date()).days > MAX_AGE_DAYS:
         return None
     now = years[0]
     before = next((c for c in years[1:] if 350 <= (now - c).days <= 380), None)
-    sales, profit = _num(income, "TotalRevenue", now), _num(income, "NetIncome", now)
-    old_sales = _num(income, "TotalRevenue", before) if before is not None else None
+    sales, profit = _num(income, revenue, now), _num(income, "NetIncome", now)
+    old_sales = _num(income, revenue, before) if before is not None else None
     old_profit = _num(income, "NetIncome", before) if before is not None else None
     equity, debt = _num(balance, "StockholdersEquity", now), _num(balance, "TotalDebt", now)
     ebit, interest = _num(income, "EBIT", now), _num(income, "InterestExpense", now)

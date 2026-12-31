@@ -42,6 +42,9 @@ check("accounts older than 18 months: nothing shown", f.work_out(*tables(), toda
 check("empty Yahoo reply: nothing shown", f.work_out(pd.DataFrame(), pd.DataFrame(), today=TODAY) is None)
 check("no year before: growth is grey", f.judge(f.work_out(*[t[[NOW]] for t in tables()], today=TODAY), False)[1][0][0] == "⚪")
 
+renamed = [x.rename(index={"TotalRevenue": "OperatingRevenue"}) for x in tables()]
+check("Yahoo calls sales OperatingRevenue", f.work_out(*renamed, today=TODAY) == f.work_out(*tables(), today=TODAY) is not None)
+
 check("no numbers: grey n/a and still a link", "⚪ n/a" in f.block("M&M", None) and "/company/M%26M/" in f.block("M&M", None))
 check("broken numbers: grey, no crash", "⚪ n/a" in f.block("TCS", {"oops": 1}))
 
