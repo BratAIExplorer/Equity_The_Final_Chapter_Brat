@@ -70,5 +70,8 @@ check("Yahoo down: nothing saved, can try again", f.cached("INFY") is None and n
 open(f.CACHE_FILE, "w").write("{broken")
 check("broken cache file: no crash", f.cached("TCS") is None)
 
+open(f.CACHE_FILE, "w").write('{"TCS": {"at": "x", "numbers": 1}, "INFY": 5}')
+check("damaged cache entries: no crash", f.cached("TCS") is None and f.cached("INFY") is None)
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

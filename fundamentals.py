@@ -110,10 +110,11 @@ def _load():
 
 def cached(symbol):
     """The saved numbers if they are fresh, else None. Reads a local file only, never the internet."""
-    entry = _load().get(symbol)
-    if isinstance(entry, dict) and time.time() - entry.get("at", 0) < CACHE_SECONDS:
-        return entry.get("numbers")
-    return None
+    try:
+        entry = _load().get(symbol) or {}
+        return entry["numbers"] if time.time() - entry.get("at", 0) < CACHE_SECONDS else None
+    except (AttributeError, KeyError, TypeError):   # damaged entry
+        return None
 
 def fetch(symbol):
     import yfinance as yf
