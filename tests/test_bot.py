@@ -256,17 +256,29 @@ b.download_historical_data = lambda s: {"AAA": series}
 b.update_excel_sheets = lambda *a: None
 def fake_analyze(sym, ser, ltp, timeframe="daily"):
     b.handle_sell_command("setsell MIDSCAN 900")
-    return {"action": "active", "data": {"Symbol": "AAA", "Timeframe": "Daily", "CMP": 10.0,
+    return {"action": "active", "data": {"Symbol": "AAA", "Timeframe": "Daily", "CMP": 10.0, "MACD Gap": 0.001,
         "Crossover Date": "2026-12-16", "Days Since Crossover": 0, "Quantity": 1, "Invested Amount": 10.0,
         "First Target Price": 11.0, "First Target EMA": "e", "Profit T1": 1.0, "Final Target Price": 12.0,
         "Final Target EMA": "e", "Profit Final": 2.0, "Stop Loss Price": 9.0, "Stop Loss EMA": "e", "Risk Amount": 1.0}}
 b.analyze_stock = fake_analyze
+asked = []
+b.fundamentals.prefetch = asked.append       # tests never go online for company numbers
 b.send_telegram_message = lambda text, reply_markup=None: False          # Telegram is failing
 b.run_scan_cycle(b.load_state())
 st = b.load_state()
 check("sell rule typed mid-scan is not erased", "MIDSCAN" in st.get("custom_sell", {}))
 check("a failed alert will be sent again", "AAA" not in st["alerted_crossovers"]["Daily"])
 check("good scan writes the heartbeat", os.path.exists(b.HEARTBEAT_FILE))
+sent = []
+b.send_telegram_message = lambda text, reply_markup=None: sent.append((text, reply_markup)) or True
+b.run_scan_cycle(b.load_state())
+sent = [m for m in sent if "Bullish Signal" in m[0]]
+check("alert: weak cross is amber, not green", "🟠 Crossed over, weak" in sent[0][0] and "🟢" not in sent[0][0])
+check("alert goes out with grey n/a when company numbers are not ready", "*Fundamentals*: ⚪ n/a" in sent[0][0])
+check("company numbers are asked for in the background", asked == ["AAA", "AAA"])
+check("Buy and Sell buttons unchanged", [k["callback_data"] for k in sent[0][1]["inline_keyboard"][0]]
+      == ["buy:AAA:1:11.00:12.00:9.00", "sell:AAA:1"])
+b.send_telegram_message = lambda text, reply_markup=None: False
 os.remove(b.HEARTBEAT_FILE)
 b.download_historical_data = lambda s: {}
 b.run_scan_cycle(b.load_state())
@@ -578,6 +590,12 @@ with open(b.CACHE_FILE, "w", encoding="utf-8") as f:
 check("alert shows the industry", b.industry_line("LAURUSLABS") == "● *Industry*: Healthcare\n")
 check("unknown stock: no industry line", b.industry_line("NOPE") == "")
 
+# --- MACD colour (words only)
+check("MACD tick: gap 0.10% of price is green", b.macd_tick(1.0, 1000.0).startswith("🟢 Crossed over, strong"))
+check("MACD tick: just under is amber", b.macd_tick(0.99, 1000.0).startswith("🟠 Crossed over, weak"))
+check("MACD tick: CLEANMAX +0.03 on 1287 is amber", b.macd_tick(0.03, 1287.0).startswith("🟠"))
+check("MACD tick: zero or below is red", b.macd_tick(0.0, 100.0).startswith("🔴") and b.macd_tick(-1, 100.0).startswith("🔴"))
+
 # --- 5-minute follow-up
 days = b.pd.date_range(end=b.datetime.datetime.now(b.IST).date() - b.datetime.timedelta(days=1), periods=260)
 rising = b.pd.Series([100 + i for i in range(260)], index=days, dtype=float)
@@ -605,6 +623,13 @@ queued(86400 * 2); b.send_rechecks({"TCS": 401.0}, {"TCS": rising})
 check("old entry dropped silently", not msgs and not b.load_state()["recheck"])
 queued(300); b.send_rechecks({"TCS": 401.0}, {"TCS": rising * float("nan")})
 check("empty history: says so instead of crashing", len(msgs) == 1 and "Could not get fresh data" in msgs[0])
+def queued_fund(flag):
+    queued(300); s = b.load_state(); s["recheck"]["TCS"]["show_fundamentals"] = flag; b.save_state(s)
+    b.send_rechecks({"TCS": 401.0}, {"TCS": rising})
+queued_fund(True)
+check("follow-up adds the company numbers the alert missed", "*Fundamentals*" in msgs[0])
+queued_fund(False)
+check("follow-up does not repeat them", "*Fundamentals*" not in msgs[0])
 b.send_telegram_message = _tg
 
 print("\nALL PASS" if ok else "\nSOME FAILED")
