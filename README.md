@@ -28,8 +28,8 @@ broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or f
 |---|---|
 | When it scans | Monday to Friday, 9:15 AM to 3:30 PM IST, about every 5 minutes |
 | Signal | Daily chart MACD cross, today or the previous trading day, price above 200 EMA |
-| MACD colour in the alert (2026-12-31, built, not yet deployed) | 🟢 crossed, and the gap over the signal line is 0.10% of the price or more. 🟠 crossed, but the gap is under 0.10%. 🔴 MACD is at or below its signal line. Green means the cross is more likely to last, **not** that the trade makes money. Amber crosses still send an alert |
-| Company health in the alert (2026-12-31, built, not yet deployed) | Sales, profit, return on equity (ROE), debt and interest cover, each 🟢 🟠 🔴, or ⚪ n/a if missing, plus one overall colour. Information only: it never buys, sells or stops an alert. See "Company health colours" below |
+| MACD colour in the alert (2026-12-31, live since 2026-12-31) | 🟢 crossed, and the gap over the signal line is 0.10% of the price or more. 🟠 crossed, but the gap is under 0.10%. 🔴 MACD is at or below its signal line. Green means the cross is more likely to last, **not** that the trade makes money. Amber crosses still send an alert |
+| Company health in the alert (2026-12-31, live since 2026-12-31) | Sales, profit, return on equity (ROE), debt and interest cover, each 🟢 🟠 🔴, or ⚪ n/a if missing, plus one overall colour. Information only: it never buys, sells or stops an alert. See "Company health colours" below |
 | Buy | Only when you tap Buy. Market order at the live price; quantity as shown in the alert |
 | Auto-sell | **Every** holding/position in the broker account that is up 10% or more on cost |
 | Your own sell rule | `setsell TCS 800` (profit), `setsell TCS @4200` (price), `clearsell TCS`, `sells` |
@@ -44,7 +44,7 @@ broker with every API detail in `.env`, daily login by SMS OTP, typed TOTP, or f
 
 Without broker details it only sends alerts: buttons and typed commands do nothing.
 
-### Company health colours (2026-12-31, built, not yet deployed)
+### Company health colours (2026-12-31, live since 2026-12-31)
 
 Yearly figures from Yahoo. The cut-offs are our judgement. They have not been tested on returns.
 
@@ -60,7 +60,7 @@ Yearly figures from Yahoo. The cut-offs are our judgement. They have not been te
 - Banks and other financial companies skip debt and interest cover, because borrowing is their business.
 - The alert never waits for Yahoo. If the numbers are not ready, the alert shows ⚪ and the 5-minute check shows them if they have arrived. Numbers are kept for 7 days.
 - The link opens Screener. It first shows the company alone: tap **View Consolidated** for the whole group. Its numbers may differ from Yahoo's.
-- **Not verified:** that Yahoo gives these numbers on the server. What you must do: run `.venv/bin/python fundamentals.py CLEANMAX INFY` there. It only reads; it sends no message and no order.
+- **Checked on the server (2026-12-31):** Yahoo gives these numbers (CLEANMAX, INFY). To check another company: `.venv/bin/python fundamentals.py SYMBOL` (read-only).
 
 ## Settings (`.env`, never committed)
 
@@ -162,7 +162,7 @@ not check the broker login or the auto-sell thread.
 - Auto-sell ignores intraday, F&O and BSE positions.
 - An alert Telegram refuses is sent again on the next scan.
 - Signal, stop-loss and target alerts show the company's NSE industry (from the saved Nifty 500 list; left out if the stock is not in it).
-- About 5 minutes after a daily signal alert (at the next scan), a follow-up shows whether MACD is still above its signal line (with the 🟢 🟠 🔴 colour, 2026-12-31, not yet deployed), whether it rose or fell, and RSI(14). Information only; it never buys or sells. No follow-up for alerts sent in the last minutes before the close.
+- About 5 minutes after a daily signal alert (at the next scan), a follow-up shows whether MACD is still above its signal line (with the 🟢 🟠 🔴 colour, live since 2026-12-31), whether it rose or fell, and RSI(14). Information only; it never buys or sells. No follow-up for alerts sent in the last minutes before the close.
 
 ## Known gaps (fix or accept before using real money)
 

@@ -12,7 +12,7 @@ This document stores the exact conditions, mathematical parameters, and operatio
 *   **State Tracker**: `macd_bot_state.json`
 *   **One-off Scanner**: `run_one_off_scan.py`
 *   **Test Alert**: `send_test_alert.py` sends one sample alert (fake stock TESTSTOCK, so no real order is possible) to Telegram; `--print` shows it without sending. Needs only the two Telegram values in `.env`.
-*   **Company Health Colours**: `fundamentals.py` (added 2026-12-31, not yet deployed). Saves its numbers in `fundamentals_cache.json` (not in git).
+*   **Company Health Colours**: `fundamentals.py` (added 2026-12-31, live since 2026-12-31). Saves its numbers in `fundamentals_cache.json` (not in git).
 
 ---
 
@@ -37,7 +37,7 @@ This document stores the exact conditions, mathematical parameters, and operatio
 *   **Bearish Drop**: If MACD crosses back below the Signal Line (bearish), the stock is dropped from the active list immediately, regardless of how recent the crossover was.
 *   **Primary Trend Filter**: Only trigger crossovers if the stock is in a primary uptrend (CMP > 200 EMA AND 50 EMA > 200 EMA). Downtrend stocks are completely filtered out.
 
-*   **MACD colour (2026-12-31, built, NOT yet deployed)**: text only, in the signal alert and the 5-minute check. Gap = MACD minus Signal Line, as a % of the price. 🔴 gap is zero or below · 🟠 crossed, gap under 0.10% · 🟢 gap 0.10% or more (`MACD_GREEN_GAP_PERCENT = 0.10` in `macd_excel_bot.py`). Green means the cross is more likely to last, **not** that the trade makes money. Amber crosses still send an alert. Buy, sell and auto-sell rules are unchanged.
+*   **MACD colour (2026-12-31, live since 2026-12-31)**: text only, in the signal alert and the 5-minute check. Gap = MACD minus Signal Line, as a % of the price. 🔴 gap is zero or below · 🟠 crossed, gap under 0.10% · 🟢 gap 0.10% or more (`MACD_GREEN_GAP_PERCENT = 0.10` in `macd_excel_bot.py`). Green means the cross is more likely to last, **not** that the trade makes money. Amber crosses still send an alert. Buy, sell and auto-sell rules are unchanged.
 
 ### Intraday LTP Integration (Date Alignment)
 To accurately detect crossovers intraday:
@@ -88,8 +88,8 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 *   The alert title is `📢 New Daily Bullish Signal Detected!_Brat`. Every Telegram message from the bot and the watchman carries `_Brat` at the end of its title line (`tag_title`; the `_` must be escaped in Markdown messages or Telegram rejects them).
 *   Crossover dates and relative lookbacks are customized (e.g. "X days ago" for Daily, "X weeks ago" for Weekly).
 *   Crossover date is stored in `macd_bot_state.json` as a memory filter.
-*   The trigger text details the Symbol, CMP, MACD colour and Fundamentals (both 2026-12-31, not yet deployed), Crossover Date, Qty, Invested, Target 1 & Final Target (with profits), Stop Loss (with risk), and a clear buying advice string.
-*   **Fundamentals block (2026-12-31, built, NOT yet deployed)**: information only; it never buys, sells or stops an alert. Yearly figures from Yahoo; accounts older than about 18 months are not shown. Cut-offs are judgement, not tested on returns.
+*   The trigger text details the Symbol, CMP, MACD colour and Fundamentals (both live since 2026-12-31), Crossover Date, Qty, Invested, Target 1 & Final Target (with profits), Stop Loss (with risk), and a clear buying advice string.
+*   **Fundamentals block (2026-12-31, live since 2026-12-31)**: information only; it never buys, sells or stops an alert. Yearly figures from Yahoo; accounts older than about 18 months are not shown. Cut-offs are judgement, not tested on returns.
     *   Sales growth: 🟢 15% or more · 🟠 5% to under 15% · 🔴 under 5%
     *   Profit growth: 🟢 15% or more · 🟠 0% to under 15%, or no profit last year but no loss now · 🔴 profit fell, or a loss
     *   ROE: 🟢 15% or more · 🟠 8% to under 15% · 🔴 under 8%, or the company owes more than it owns (debt/equity is then left out)
@@ -99,8 +99,8 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
     *   Companies in NSE's "Financial Services" industry skip debt/equity and interest cover. A missing number shows ⚪ n/a.
     *   Fetched in the background, so the alert never waits. If not ready, the alert shows ⚪ and the 5-minute check shows them if they have arrived. Kept for 7 days.
     *   The link opens Screener, which first shows standalone figures (tap **View Consolidated**). Its numbers may differ from Yahoo's.
-    *   **Not verified live**: Yahoo fundamentals on the server. Check with `.venv/bin/python fundamentals.py CLEANMAX INFY` (read-only).
-*   **Link previews (2026-12-31, not yet deployed)**: switched off in the bot's Telegram messages.
+    *   **Checked on the server (2026-12-31)**: Yahoo figures read for CLEANMAX and INFY. Sales come from Yahoo's `OperatingRevenue` row when there is no `TotalRevenue` (NSE companies).
+*   **Link previews (live since 2026-12-31)**: switched off in the bot's Telegram messages.
 
 ---
 
@@ -134,7 +134,7 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 *   **Price at click time**: the order is a market order, so it fills at the live price when you press Buy, not the alert price (Zerodha only: `market_protection=1.0` caps slippage at 1%; mStock has no such field, so there is **no slippage cap on mStock**). The quantity is fixed when the alert is sent (₹25,000 / alert price) unless you change it with the quantity buttons; it is not recomputed at click time. Targets and Stop Loss also stay as at alert time.
 *   After successful execution, the button block on the Telegram message is edited to show `[Executed: BUY/SELL {Qty} Qty]`.
 
-### Automated Target Profit Sell (10% gain; was ₹300 until 2026-12-29, new rule built but NOT yet deployed)
+### Automated Target Profit Sell (10% gain; was ₹300 until 2026-12-29, live since 2026-12-29, commit 214b096)
 *   **Active Holdings & Positions Scanning**: During every 5-minute scan cycle, the bot scans active **Holdings** (multi-day trades) and **Positions** (same-day open trades) directly from your broker account.
 *   **mStock data quirks (handled in `mstock_client.py`)**: the API's own `pnl` fields come back as 0, so profit is worked out as `(last_price - average_price) x quantity` (and is 0 if either price is missing). Holdings name companies in full ("BANK OF MAHARASHTRA"), so each holding is turned into its NSE ticker through the script master (`instruments/scriptmaster`, matched on `instrument_token`); a holding that cannot be matched is skipped and logged, never guessed. Positions with a blank product are read as CNC.
 *   **Check frequency**: a separate thread checks every **10 seconds** during market hours (not once per 5-minute scan).
@@ -174,13 +174,28 @@ Excel workbook `MACD_Signals.xlsx` contains two sheets:
 *   RSI below 55, 60, 65 or 70 did not improve results overall. "MACD climbing" is automatically true on the cross day.
 *   Rs.300 auto-sell: about 98% wins with no stop but average near zero; negative with a 5% or 10% stop.
 
-**Target test (same day, not independently reviewed)**: with no stop, a 10% target made about 16%/yr, Rs.300 about 0.6%, holding about 21%. See `research/us_backtest/RESULTS_TARGET.md`. Owner chose 10%; code and tests changed the same day, live server still on Rs.300 until deployed. Before deploy: any holding already up 10% but under Rs.300 will sell at the first check (`hold` what you want kept). Zerodha only (not used now, unverified): T1 shares could make the cost look too small and sell early; fix before ever switching broker.
+**Target test (same day, not independently reviewed)**: with no stop, a 10% target made about 16%/yr, Rs.300 about 0.6%, holding about 21%. See `research/us_backtest/RESULTS_TARGET.md`. Owner chose 10%; code and tests changed the same day, deployed as 214b096 the same day. Checked read-only after deploy: no holding met the new rule. Zerodha only (not used now, unverified): T1 shares could make the cost look too small and sell early; fix before ever switching broker.
 
 **Possible features (none tested to improve returns)**: second check near 3:10 pm; % to target and stop and reward after fees; same-industry holdings count; Nifty above/below 200-day average; fix lost stop-loss alert (marked sent even if Telegram fails); compare holdings before stop/target alerts; warn when auto-sell stops working.
 
-**Recommended order**: 1) done; 2) deploy the 10% auto-sell rule (stop-loss rule still open); 3) fix the lost stop-loss alert; 4) add % to target and stop; 5) review a week of follow-ups before adding more.
+**Recommended order**: 1) done; 2) done, 10% auto-sell is live (stop-loss rule still open); 3) fix the lost stop-loss alert; 4) add % to target and stop; 5) review a week of follow-ups before adding more.
 
 ---
+
+## 10. Deploy record 2026-12-31: MACD colours and company health (PR 6)
+
+Live on the server at `d5f396d` (was `214b096`). Roll back: `git checkout 214b096` then `bash start_server.sh`.
+
+**Tested before deploy (laptop):** all six test files pass on the merged code. Testing found that company health always showed n/a (Yahoo has no `TotalRevenue` row for NSE companies); fixed before merge, with a test.
+
+**Tested on the live server, 2026-12-31 evening (market closed):**
+*   Bot restarted and online under PM2.
+*   Yahoo figures read for CLEANMAX and INFY; background fetch saved INFY to `fundamentals_cache.json` and read it back.
+*   One TEST alert (made-up stock TESTSTOCK, made-up figures) accepted by Telegram.
+
+**NOT yet proven live:**
+*   A real signal alert with the colour and health lines, and its 5-minute check (needs a real cross in market hours).
+*   mStock session after the restart: mStock answered HTTP 502 at 18:44 and 18:46 IST, so the bot was logged out of the broker that evening (no Buy, Sell or auto-sell until a login works). It should log in by itself from 9:00 IST on the next trading day (Fri 2027-01-01). If it does not, send `login`.
 
 ## 8. Server, watchman and safety rules (updated 2026-12-16)
 
